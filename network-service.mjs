@@ -48,8 +48,14 @@ let bonjour;
 let browser;
 let published;
 let syncTimer;
+let discoverySyncTimer;
 let leaseTimer;
 let syncing = false;
+// mDNS `up` events can arrive while the initial sync is still spending its
+// timeout budget on static peers. Do not lose that signal: queue one follow-up
+// sync for the newly discovered endpoints instead of waiting for the next full
+// interval (which is exactly the first-lookup/retry discovery gap).
+let syncAgain = false;
 let noSessionsSince;
 let stopping = false;
 // endpoint -> { failures, lastSuccessAt, lastFailureAt, lastError, nextAttemptAt }
@@ -324,8 +330,26 @@ async function syncPeer(endpoint) {
   await fetchJson(`${endpoint}/v1/state`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(merged) });
 }
 
+function requestDiscoverySync() {
+  if (stopping) return;
+  if (syncing) {
+    syncAgain = true;
+    return;
+  }
+  if (discoverySyncTimer) return;
+  discoverySyncTimer = setTimeout(() => {
+    discoverySyncTimer = undefined;
+    void syncAll();
+  }, 25);
+  discoverySyncTimer.unref?.();
+}
+
 async function syncAll() {
-  if (syncing || stopping) return;
+  if (stopping) return;
+  if (syncing) {
+    syncAgain = true;
+    return;
+  }
   syncing = true;
   try {
     const endpoints = peerEndpoints();
@@ -344,6 +368,10 @@ async function syncAll() {
     for (const endpoint of [...peerHealth.keys()]) if (!endpoints.includes(endpoint)) peerHealth.delete(endpoint);
   } finally {
     syncing = false;
+    if (syncAgain && !stopping) {
+      syncAgain = false;
+      requestDiscoverySync();
+    }
   }
 }
 
@@ -410,9 +438,20 @@ async function startMdns() {
     browser = bonjour.find({ type: SERVICE_TYPE }, (service) => {
       if (service.txt?.node === node.id) return;
       const endpoint = endpointFromService(service);
-      if (endpoint) discoveredPeers.set(service.fqdn || service.name || endpoint, endpoint);
+      if (!endpoint) return;
+      const key = service.fqdn || service.name || endpoint;
+      const previous = discoveredPeers.get(key);
+      discoveredPeers.set(key, endpoint);
+      // The first lookup must not wait for the ordinary sync interval after
+      // discovery. If initial sync is in flight, requestDiscoverySync records a
+      // follow-up and runs it as soon as that work releases the guard.
+      if (previous !== endpoint) requestDiscoverySync();
     });
-    browser.on("down", (service) => discoveredPeers.delete(service.fqdn || service.name));
+    browser.on("down", (service) => {
+      discoveredPeers.delete(service.fqdn || service.name);
+    });
+    browser.on("srv-update", requestDiscoverySync);
+    browser.on("txt-update", requestDiscoverySync);
   } catch (error) {
     console.error("pi-team-room: mDNS unavailable; static peers still work:", error instanceof Error ? error.message : String(error));
   }
@@ -422,6 +461,7 @@ function stop() {
   if (stopping) return;
   stopping = true;
   clearInterval(syncTimer);
+  clearTimeout(discoverySyncTimer);
   clearInterval(leaseTimer);
   try { browser?.stop(); } catch { /* best effort */ }
   try { published?.stop(); } catch { /* best effort */ }

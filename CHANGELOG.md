@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- **mDNS discovery now triggers an immediate follow-up sync.** The network node used to start its
+  initial sync immediately after opening the mDNS browser. `up` announcements arrive asynchronously,
+  so a fresh node could answer its first room lookup from only local state; a retry after the normal
+  sync interval then showed peers such as `home-ops`. A discovered endpoint now queues a sync as soon
+  as it appears; if static-peer timeouts are still in flight, the request is held and runs immediately
+  when that batch releases. The ordinary interval remains as a backstop, and the node never runs two
+  syncs concurrently.
 - **Room records are clipped in the middle, and the writer is told.** A checkpoint or durable fact
   over its cap used to be cut from the front and saved anyway, with a plain `Checkpoint saved` in
   reply - so the resume instruction, which is the last line people write, was the first thing
