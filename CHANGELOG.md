@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+- **Busy-session follow-ups no longer double-surface after an inbox read.** The old path handed a
+  `followUp` to Pi while the current turn was still running. Pi queued it for later, but the agent
+  could call `action=inbox` first and read the same message; the queued wake then arrived anyway,
+  costing a second decision. Automatic follow-ups now stay in the room until `agent_settled`, where
+  an explicit inbox read can mark them delivered and cancel the wake. Explicit `steer` still arrives
+  immediately, and the deferred mode remains a follow-up rather than becoming an interrupt merely
+  because the recipient became idle. Cleanly exited sessions remain retained for six hours as resume
+  points and are excluded from active presence; that is intentional, not a presence leak.
 - **mDNS discovery now triggers an immediate follow-up sync.** The network node used to start its
   initial sync immediately after opening the mDNS browser. `up` announcements arrive asynchronously,
   so a fresh node could answer its first room lookup from only local state; a retry after the normal

@@ -906,6 +906,11 @@ export default function (pi: ExtensionAPI) {
     lastCheckpointShownAt = undefined;
   };
   let deliveryInFlight = false;
+  // Auto follow-ups found while a turn is running are deferred to
+  // agent_settled. Remember that choice so an ask does not turn into an
+  // interrupting steer merely because the recipient became idle before the
+  // deferred delivery was sent.
+  const deferredFollowUps = new Set<string>();
   // Messages already pushed into this session in-process. If the delivered stamp
   // fails to land, the next poll must not wake the peer a second time for them.
   const locallySent = new Set<string>();
@@ -1200,6 +1205,7 @@ export default function (pi: ExtensionAPI) {
         .filter((message) => message.toSessionId === current!.id && !message.deliveredAt && !locallySent.has(message.id) &&
           (message.kind === "question" || message.kind === "delegation" || message.kind === "reply"))
         .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+      for (const id of deferredFollowUps) if (!pending.some((message) => message.id === id)) deferredFollowUps.delete(id);
       if (pending.length === 0) return;
 
       // A done signal is deliberately passive: mark it delivered so it does not
@@ -1247,11 +1253,22 @@ export default function (pi: ExtensionAPI) {
       // marked it, and a plain reply to an idle peer is a follow-up rather than
       // an interrupt - the recipient already chose to engage with that exchange,
       // so the next round is not a blocker and should wait for a turn boundary.
+      const wasDeferred = queued.some((item) => deferredFollowUps.has(item.id));
       const requested: StoredMessageDelivery = queued.some((item) => item.delivery === "steer")
         ? "steer"
         : queued.find((item) => item.delivery === "followUp")?.delivery
-          ?? (idle && queued.some((item) => item.kind !== "reply") ? "steer" : "followUp");
+          ?? (wasDeferred || !idle ? "followUp" : (queued.some((item) => item.kind !== "reply") ? "steer" : "followUp"));
       const deliveryAs: StoredMessageDelivery = requested === "steer" && !budget.canSteer ? "followUp" : requested;
+      // Do not hand a follow-up to Pi while a turn is still running. Pi queues
+      // that custom message, but the current agent can call action=inbox before
+      // the queued follow-up is injected; the same message then appears in the
+      // inbox and in the next turn. Leave it pending and deliver from
+      // agent_settled instead, after the recipient has finished its work and
+      // after any explicit inbox read can mark it delivered.
+      if (!idle && deliveryAs === "followUp") {
+        for (const item of queued) deferredFollowUps.add(item.id);
+        return;
+      }
       const deliveryContext = deliveryAs === "steer"
         ? "This was sent as a steering message because it may affect your next decision. Do not abandon current work merely because it arrived; first decide whether it is relevant."
         : "This was queued as a follow-up because you were busy. Once your current work is complete, decide whether it is relevant and needs follow-up.";
@@ -1299,7 +1316,10 @@ export default function (pi: ExtensionAPI) {
         return;
       }
       const timestamp = now();
-      for (const item of queued) locallySent.add(item.id);
+      for (const item of queued) {
+        deferredFollowUps.delete(item.id);
+        locallySent.add(item.id);
+      }
       if (locallySent.size > 400) for (const id of [...locallySent].slice(0, 200)) locallySent.delete(id);
       await updateState((state) => {
         for (const item of state.messages) {
@@ -1963,6 +1983,9 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async (_event, ctx) => {
     if (current) {
       await heartbeatOnce(ctx, "idle");
+      // Follow-ups intentionally wait for this boundary so an explicit inbox
+      // read during the just-finished turn can cancel the queued wake cleanly.
+      await deliverPendingMessages(ctx).catch(() => undefined);
       await refreshWidget(ctx);
     }
   });

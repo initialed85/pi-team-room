@@ -480,28 +480,32 @@ try {
   await foxtrot.handlers.before_agent_start({ systemPrompt: "BASE" }, foxtrot.ctx);
   const followUpQuestion = await call(alpha, { action: "ask", agent: "foxtrot", text: "when you finish, can you check the logs?" });
   assert.match(followUpQuestion, /delivery: followUp \(auto\)/);
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
+  assert.equal(foxtrot.sendCalls.length, 0, "a busy peer keeps an automatic follow-up pending until its turn settles");
+  foxtrot.setIdle(true);
+  await foxtrot.handlers.agent_settled({}, foxtrot.ctx);
   const followUp = await waitFor("automatic follow-up", () => foxtrot.sendCalls.find((entry) => entry.message?.content?.includes("check the logs")));
-  assert.ok(followUp, "busy peer receives an automatic follow-up");
+  assert.ok(followUp, "busy peer receives an automatic follow-up after settling");
   assert.equal(followUp.options.deliverAs, "followUp");
   assert.match(followUp.message.content, /queued as a follow-up/);
 
   const manual = makePeer("13131313-1111-2222-3333-444444444444", "manual", false, "/tmp/project-manual");
   await manual.handlers.session_start({}, manual.ctx);
   await manual.handlers.before_agent_start({ systemPrompt: "BASE" }, manual.ctx);
-  manual.sendMessageFailures = 100;
   await call(alpha, { action: "ask", agent: "manual", text: "inspect this when convenient" });
-  await new Promise((resolvePromise) => setTimeout(resolvePromise, 80));
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 300));
   const pendingManualState = JSON.parse(readFileSync(statePath, "utf8"));
   const pendingManualMessage = pendingManualState.messages.find((message) => message.text === "inspect this when convenient");
-  assert.equal(pendingManualMessage.deliveredAt, undefined, "failed queued follow-up remains pending");
+  assert.equal(manual.sendCalls.length, 0, "busy follow-up is not handed to Pi before the turn settles");
+  assert.equal(pendingManualMessage.deliveredAt, undefined, "unread follow-up remains pending");
   assert.match(await call(manual, { action: "inbox" }), /inspect this when convenient/);
   const stateAfterManualInbox = JSON.parse(readFileSync(statePath, "utf8"));
   const manuallyReadMessage = stateAfterManualInbox.messages.find((message) => message.text === "inspect this when convenient");
   assert.ok(manuallyReadMessage.deliveredAt, "manual inbox inspection records delivery");
-  manual.sendMessageFailures = 0;
   manual.setIdle(true);
+  await manual.handlers.agent_settled({}, manual.ctx);
   await new Promise((resolvePromise) => setTimeout(resolvePromise, 140));
-  assert.equal(manual.sendCalls.length, 0, "manually read busy message does not trigger a duplicate wake");
+  assert.equal(manual.sendCalls.length, 0, "manually read busy message cancels the deferred wake");
 
   // A terminal 🐈 message is delivered passively and cannot trigger a reply loop.
   const echo = makePeer("eeeeeeee-1111-2222-3333-444444444444", "echo", true, "/tmp/project-echo");
