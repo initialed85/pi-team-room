@@ -688,6 +688,7 @@ function renderPulse(state: TeamRoomState, current: WorkSession, options: { incl
   const updates = relevantUpdates(state, current);
   const messages = unreadMessages(state, current);
   const lines = ["Team pulse (machine-wide shared context):"];
+  const labels = idLabels([...sessions.map((session) => session.id), ...messages.map((message) => message.id)]);
   const peers = sessions.filter((session) => session.id !== current.id);
   if (peers.length === 0) {
     lines.push("- No other active sessions on this machine.");
@@ -695,7 +696,7 @@ function renderPulse(state: TeamRoomState, current: WorkSession, options: { incl
     for (const peer of peers.slice(0, 5)) {
       const focus = peer.focus || peer.checkpoint?.text || "no focus recorded";
       const headline = includeBroadcasts ? `: ${truncate(focus, 150)}` : "";
-      lines.push(`- ${peer.name} [${shortId(peer.id)}] (${peer.status}, ${projectLabel(peer.project)}, owns: ${ownershipLabel(peer)})${headline}`);
+      lines.push(`- ${peer.name} [${shortId(peer.id, labels)}] (${peer.status}, ${projectLabel(peer.project)}, owns: ${ownershipLabel(peer)})${headline}`);
     }
     lines.push("- The `owns:` lane is each peer's tiebreaker: inside it, their call is the one that ships.");
   }
@@ -707,7 +708,7 @@ function renderPulse(state: TeamRoomState, current: WorkSession, options: { incl
   if (messages.length > 0) {
     lines.push("", "New teammate messages:");
     for (const message of messages.slice(0, 4)) {
-      lines.push(`- [${shortId(message.id)}] ${message.fromName}: ${truncate(message.text, MAX_PULSE_MESSAGE_LENGTH)}${delegationInline(message)}`);
+      lines.push(`- [${shortId(message.id, labels)}] ${message.fromName}: ${truncate(message.text, MAX_PULSE_MESSAGE_LENGTH)}${delegationInline(message)}`);
     }
     if (messages.length > 4) lines.push(`- … and ${messages.length - 4} more; use team_room action=inbox.`);
   }
@@ -737,12 +738,13 @@ function renderSummaryLines(state: TeamRoomState, session: WorkSession): string[
   const lines: string[] = [];
   lines.push(`Team room — machine-wide (current: ${projectLabel(session.project)})`);
   const peers = activeSessions(state, session).filter((item) => item.id !== session.id).slice(0, 5);
+  const labels = idLabels(peers.map((item) => item.id));
   if (peers.length === 0) {
     lines.push("no other active sessions on this machine");
   } else {
     for (const peer of peers) {
       const note = peer.focus || peer.checkpoint?.text || "no focus";
-      lines.push(`• ${peer.name} [${shortId(peer.id)}] (${peer.status}, ${projectLabel(peer.project)}): ${truncate(note, 100)}`);
+      lines.push(`• ${peer.name} [${shortId(peer.id, labels)}] (${peer.status}, ${projectLabel(peer.project)}): ${truncate(note, 100)}`);
     }
   }
   for (const update of relevantUpdates(state, session).slice(0, 2)) {
@@ -753,8 +755,31 @@ function renderSummaryLines(state: TeamRoomState, session: WorkSession): string[
   return lines;
 }
 
-function shortId(id: string): string {
-  return id.slice(0, 8);
+// Pi session ids are UUIDv7: the first 12 hex digits are the creation time in
+// milliseconds, so a shorter prefix collapses everything provisioned in one
+// burst. Five peers here shared `01a1b9ad`, and a reader concluded the room
+// could not tell sessions apart. Labels therefore carry millisecond resolution,
+// and `idLabels` widens any collision to the full id so a printed label is
+// never two things at once.
+const ID_LABEL_PREFIX = 13; // 12 hex plus the canonical dash: `01a1b9ad-5aff`
+
+function shortId(id: string, labels?: Map<string, string>): string {
+  return labels?.get(id) ?? id.slice(0, ID_LABEL_PREFIX);
+}
+
+/** Short label per id, expanded to the full id wherever two labels would collide. */
+function idLabels(ids: string[]): Map<string, string> {
+  const counts = new Map<string, number>();
+  for (const id of ids) counts.set(id.slice(0, ID_LABEL_PREFIX), (counts.get(id.slice(0, ID_LABEL_PREFIX)) ?? 0) + 1);
+  const labels = new Map<string, string>();
+  for (const id of ids) labels.set(id, (counts.get(id.slice(0, ID_LABEL_PREFIX)) ?? 0) > 1 ? id : id.slice(0, ID_LABEL_PREFIX));
+  return labels;
+}
+
+/** Random tail of an id (the UUIDv7 node field), used where a label is a key. */
+function idHexTail(id: string): string {
+  const hex = id.replace(/[^0-9a-fA-F]/g, "");
+  return (hex.length >= 8 ? hex.slice(-8) : id).toLowerCase();
 }
 
 function normalizeDelivery(value: unknown): MessageDelivery {
@@ -844,11 +869,12 @@ function splitDelegationArgs(words: string[]): DelegationCommandArgs {
 
 function renderInbox(messages: TeamMessage[]): string {
   if (messages.length === 0) return "Inbox is clear.";
+  const labels = idLabels(messages.map((message) => message.id));
   return messages
     .map((message) => {
       const depth = typeof message.threadDepth === "number" && message.threadDepth > 0 ? `, thread: ${message.threadDepth} deep` : "";
       const owns = message.fromOwns?.length ? `, owns: ${message.fromOwns.join(", ")}` : "";
-      const header = `[${message.kind} ${shortId(message.id)}${owns}${depth}] ${message.fromName}: ${message.text}`;
+      const header = `[${message.kind} ${shortId(message.id, labels)}${owns}${depth}] ${message.fromName}: ${message.text}`;
       const details = message.delegation;
       if (!details) return header;
       const lines = [header, `  Target: ${details.target}`, `  Scope: ${details.scope}`];
@@ -985,7 +1011,7 @@ export default function (pi: ExtensionAPI) {
     const timestamp = now();
     const next: WorkSession = {
       id,
-      name: sessionName(ctx, existing?.name || `pi-${id.slice(0, 8)}`),
+      name: sessionName(ctx, existing?.name || `pi-${idHexTail(id)}`),
       cwd: ctx.cwd,
       project: projectInfo.project,
       branch: projectInfo.branch,
@@ -1375,6 +1401,7 @@ export default function (pi: ExtensionAPI) {
     if (includeLeadingSpacer) addLine("");
     const rail = theme.fg("accent", "▌ ");
     const peers = activeSessions(state, session).filter((item) => item.id !== session.id);
+    const peerLabels = idLabels(peers.map((item) => item.id));
     const statusMark = (status: SessionStatus): string => status === "working" ? "●" : "○";
     const statusColor = (status: SessionStatus): "warning" | "success" => status === "working" ? "warning" : "success";
     const peerLabel = (peer: WorkSession): string =>
@@ -1394,7 +1421,7 @@ export default function (pi: ExtensionAPI) {
       } else {
         for (const peer of peers.slice(0, 5)) {
           const note = peer.focus || peer.checkpoint?.text || "no focus";
-          addLine(`${rail}${peerLabel(peer)} ${theme.fg("dim", `[${shortId(peer.id)}] (${projectLabel(peer.project)}):`)} ${theme.fg("text", truncate(note, 100))}`);
+          addLine(`${rail}${peerLabel(peer)} ${theme.fg("dim", `[${shortId(peer.id, peerLabels)}] (${projectLabel(peer.project)}):`)} ${theme.fg("text", truncate(note, 100))}`);
         }
       }
       for (const update of relevantUpdates(state, session).slice(0, 2)) {
@@ -1757,9 +1784,18 @@ export default function (pi: ExtensionAPI) {
       throw new Error("Delegation requires target and scope");
     }
     return updateState((state) => {
-      const target = activeSessions(state, current!).find((item) => item.id !== current!.id &&
+      const candidates = activeSessions(state, current!).filter((item) => item.id !== current!.id &&
         (item.name.toLowerCase() === cleanAgent || item.id.toLowerCase() === cleanAgent || item.id.toLowerCase().startsWith(cleanAgent)));
-      if (!target) return `No active peer named or identified by ${agent} found in this team room. Use action=pulse to see peers.`;
+      // Routing is by name today, but an id prefix is also accepted, and a
+      // truncated id used to resolve to whichever peer happened to sort first.
+      // Ambiguity is now an error rather than a coin toss.
+      const exact = candidates.filter((item) => item.name.toLowerCase() === cleanAgent || item.id.toLowerCase() === cleanAgent);
+      const matches = exact.length > 0 ? exact : candidates;
+      if (matches.length === 0) return `No active peer named or identified by ${agent} found in this team room. Use action=pulse to see peers.`;
+      if (matches.length > 1) {
+        return `“${agent}” matches ${matches.length} active peers (${matches.map((item) => `${item.name} ${shortId(item.id, idLabels(matches.map((candidate) => candidate.id)))}`).join(", ")}); use a full session id or the exact name.`;
+      }
+      const target = matches[0]!;
       const message: TeamMessage = {
         id: randomUUID(), kind, fromSessionId: current!.id, fromName: current!.name,
         toSessionId: target.id, text: clean, createdAt: now(), threadDepth: 0,
@@ -1773,7 +1809,7 @@ export default function (pi: ExtensionAPI) {
       const selected = delivery === "auto" ? `${recommendation} (auto)` : delivery;
       const label = kind === "delegation" ? "Delegation sent" : "Question sent";
       const details = delegation ? ` [target: ${truncate(delegation.target, 120)}; scope: ${confirmationPreview(delegation.scope)}]` : "";
-      return `${label} to ${target.name} [${target.status}; owns: ${ownershipLabel(target)}; focus: ${truncate(focus, 120)}; delivery: ${selected}; message id: ${shortId(message.id)}]${details}: ${confirmationPreview(clean)}`;
+      return `${label} to ${target.name} [${target.status}; owns: ${ownershipLabel(target)}; focus: ${truncate(focus, 120)}; delivery: ${selected}; message id: ${message.id}]${details}: ${confirmationPreview(clean)}`;
     });
   }
 
@@ -1815,9 +1851,13 @@ export default function (pi: ExtensionAPI) {
     const delivery = normalizeDelivery(requestedDelivery);
     if (!cleanId || !clean) throw new Error("Reply requires a message id and text");
     return updateState((state) => {
-      const original = state.messages.find((item) => item.toSessionId === current!.id &&
+      const matches = state.messages.filter((item) => item.toSessionId === current!.id &&
         (item.id.toLowerCase() === cleanId || item.id.toLowerCase().startsWith(cleanId)));
-      if (!original) return `No message matching ${messageId} found in your inbox.`;
+      if (matches.length === 0) return `No message matching ${messageId} found in your inbox.`;
+      if (matches.length > 1) {
+        return `“${messageId}” matches ${matches.length} messages in your inbox (${matches.map((item) => item.id).join(", ")}); use a longer prefix.`;
+      }
+      const original = matches[0]!;
       if (isDoneSignal(original.text)) return `That message is a terminal ${DONE_SIGNAL} signal; do not reply to it.`;
       const target = state.sessions.find((item) => item.id === original.fromSessionId);
       const depth = threadDepthOf(state, original) + 1;
@@ -1847,7 +1887,7 @@ export default function (pi: ExtensionAPI) {
         : depth >= THREAD_SOFT_DEPTH
           ? ` Thread is ${depth} deep; prefer closing it over another round.`
           : "";
-      return `Reply sent to ${original.fromName} [${targetStatus}; owns: ${target ? ownershipLabel(target) : "unknown"}; focus: ${truncate(targetFocus, 120)}; delivery: ${effect}; thread depth: ${depth}; message id: ${shortId(message.id)}]: ${confirmationPreview(clean)}${advice}`;
+      return `Reply sent to ${original.fromName} [${targetStatus}; owns: ${target ? ownershipLabel(target) : "unknown"}; focus: ${truncate(targetFocus, 120)}; delivery: ${effect}; thread depth: ${depth}; message id: ${message.id}]: ${confirmationPreview(clean)}${advice}`;
     });
   }
 

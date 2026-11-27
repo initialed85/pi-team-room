@@ -116,6 +116,10 @@ try {
     bold(text) { return `<bold>${text}</bold>`; },
   };
 
+  // Every fixture instance is registered so a later section can silence the
+  // earlier ones' heartbeats instead of racing them.
+  const allPeers = [];
+
   function makePeer(id, name, idle = true, project = "/tmp/team-room") {
     let idleState = idle;
     const stub = {
@@ -230,6 +234,7 @@ try {
       },
     };
     stub.setIdle = (value) => { idleState = value; };
+    allPeers.push(stub);
     return stub;
   }
 
@@ -342,7 +347,7 @@ try {
   const inbox = await call(alpha, { action: "inbox" });
   // The inbox header carries the sender's owned lane and the thread depth beside
   // the id, so the id is no longer the only thing inside the brackets.
-  const messageId = inbox.match(/\[question ([0-9a-f]{8})[,\]]/)?.[1];
+  const messageId = inbox.match(/\[question ([0-9a-f]{8}-[0-9a-f]{4})[,\]]/)?.[1];
   assert.ok(messageId, "inbox includes a short message id");
   assert.match(inbox, /owns: bravo/, "inbox attributes the message to the sender's lane");
   assert.match(await call(alpha, { action: "reply", messageId, text: "the refresh-token test" }), /Reply sent/);
@@ -988,6 +993,111 @@ try {
 
   await lane.handlers.session_shutdown({}, lane.ctx);
   await peerLane.handlers.session_shutdown({}, peerLane.ctx);
+
+  // --- Id labels carry millisecond resolution, and an ambiguous handle is refused ---
+  // Pi session ids are UUIDv7: the first 8 hex are only the top 32 bits of the
+  // creation time in ms, so a provisioning burst collapses onto one printed
+  // label. Five real peers here shared `01a1b9ad`, and a reader concluded from
+  // it that the room could not tell sessions apart and routed work to the wrong
+  // one. Names and full ids were always distinct; only the label lay.
+  const burstIds = {
+    msA: "01a1b9ad-5aff-713b-9a74-a2052fb1582e",
+    msB: "01a1b9ad-68fd-74cd-9400-98ed421a6bda",
+    sameMsAsA: "01a1b9ad-5aff-7abc-9fc3-5d6b5c037fc8",
+  };
+  const watcher = makePeer("cccccccc-1111-2222-3333-444444444444", "watcher", true, "/tmp/project-watcher");
+  const labelPeers = [
+    makePeer(burstIds.msA, "burst-a", true, "/tmp/project-burst-a"),
+    makePeer(burstIds.msB, "burst-b", true, "/tmp/project-burst-b"),
+    makePeer(burstIds.sameMsAsA, "burst-c", true, "/tmp/project-burst-c"),
+    watcher,
+  ];
+  // Silence the earlier fixtures: a heartbeat would re-assert their presence and
+  // could push a burst peer out of the five lines the pulse shows.
+  for (const peer of allPeers.filter((item) => !labelPeers.includes(item))) {
+    await peer.handlers.session_shutdown({}, peer.ctx);
+  }
+  for (const peer of labelPeers) await peer.handlers.session_start({}, peer.ctx);
+  // The pulse lists at most five peers, so narrow the room to just these four
+  // rather than depending on which of the earlier fixtures are still active.
+  {
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    const keep = new Set(labelPeers.map((peer) => peer.ctx.sessionManager.getSessionId()));
+    state.sessions = state.sessions.filter((session) => keep.has(session.id));
+    state.messages = [];
+    await writeFile(statePath, JSON.stringify(state));
+  }
+
+  const burstPulse = await call(watcher, { action: "pulse" });
+  const labelLines = burstPulse.split("\n").filter((line) => /burst-[abc] \[/.test(line));
+  assert.equal(labelLines.length, 3, "every colliding burst peer is listed in the pulse");
+  const labels = labelLines.map((line) => line.match(/\[([^\]]+)\]/)[1]);
+  assert.equal(new Set(labels).size, labels.length, "no two peers in one pulse share a printed label");
+  assert.match(burstPulse, /burst-b \[01a1b9ad-68fd\]/, "a unique peer keeps the 12-hex millisecond label");
+  assert.ok(burstPulse.includes(`burst-a [${burstIds.msA}]`), "both members of a same-millisecond pair widen to their full ids");
+  assert.ok(burstPulse.includes(`burst-c [${burstIds.sameMsAsA}]`), "a same-millisecond peer is widened to its full id");
+
+  // Labels are also handles: `agent` accepts an id prefix, so a truncated one
+  // must fail loudly instead of resolving to whichever peer sorted first.
+  assert.match(
+    await call(watcher, { action: "ask", agent: "01a1b9ad", text: "which of you is it?" }),
+    /matches 3 active peers/,
+    "an id prefix that fits several peers is refused rather than delivered to the first match",
+  );
+  assert.match(await call(watcher, { action: "ask", agent: "burst-b", text: "you specifically" }), /Question sent to burst-b/);
+  assert.match(
+    await call(watcher, { action: "ask", agent: burstIds.msA, text: "full id" }),
+    /Question sent to burst-a/,
+    "a full session id still routes",
+  );
+
+  // The same trap for message handles: two inbox messages from one burst share
+  // their first 8 hex, and a reply used to attach to whichever came first.
+  {
+    const state = JSON.parse(readFileSync(statePath, "utf8"));
+    state.messages = [
+      {
+        id: "01a1b9ad-5aff-4000-8000-0000000000a1", kind: "question", fromSessionId: burstIds.msA,
+        fromName: "burst-a", toSessionId: watcher.ctx.sessionManager.getSessionId(), text: "first of the pair",
+        createdAt: new Date().toISOString(), threadDepth: 0, fromOwns: ["burst-a"],
+      },
+      {
+        id: "01a1b9ad-5aff-4000-8000-0000000000b2", kind: "question", fromSessionId: burstIds.sameMsAsA,
+        fromName: "burst-c", toSessionId: watcher.ctx.sessionManager.getSessionId(), text: "second of the pair",
+        createdAt: new Date().toISOString(), threadDepth: 0, fromOwns: ["burst-c"],
+      },
+    ];
+    await writeFile(statePath, JSON.stringify(state));
+  }
+  const burstInbox = await call(watcher, { action: "inbox" });
+  const inboxLabels = burstInbox.split("\n").flatMap((line) => [...line.matchAll(/\[question ([^,\]]+)[,\]]/g)].map((match) => match[1]));
+  assert.equal(inboxLabels.length, 2, "both colliding messages are listed");
+  assert.equal(new Set(inboxLabels).size, 2, "inbox labels distinguish two messages created in the same millisecond");
+  assert.match(
+    await call(watcher, { action: "reply", messageId: "01a1b9ad", text: "to which one?" }),
+    /matches 2 messages in your inbox/,
+    "a message-id prefix that fits two inbox messages is refused, not answered at random",
+  );
+  assert.match(
+    await call(watcher, { action: "reply", messageId: "01a1b9ad-5aff-4000-8000-0000000000b2", text: "you then" }),
+    /Reply sent to burst-c/,
+    "the full id still replies to the intended message",
+  );
+
+  for (const peer of labelPeers) await peer.handlers.session_shutdown({}, peer.ctx);
+
+  // A fallback name is a routing key, not just a label, so it must not collapse
+  // either: peers with no session name used to be called `pi-01a1b9ad` together.
+  const unnamedIds = ["01a1beef-0001-7000-8000-00000000aa11", "01a1beef-0002-7000-8000-00000000bb22"];
+  const unnamedPeers = unnamedIds.map((id, index) => makePeer(id, null, true, `/tmp/project-unnamed-${index}`));
+  for (const peer of unnamedPeers) await peer.handlers.session_start({}, peer.ctx);
+  const fallbackNames = JSON.parse(readFileSync(statePath, "utf8")).sessions
+    .filter((session) => unnamedIds.includes(session.id))
+    .map((session) => session.name)
+    .sort();
+  assert.equal(new Set(fallbackNames).size, 2, "two peers sharing an 8-hex prefix get different fallback names");
+  assert.deepEqual(fallbackNames, ["pi-0000aa11", "pi-0000bb22"], "the fallback name comes from the random tail, not the timestamp prefix");
+  for (const peer of unnamedPeers) await peer.handlers.session_shutdown({}, peer.ctx);
 
   // Let any heartbeat callbacks already in flight finish before removing the
   // temporary state directory.

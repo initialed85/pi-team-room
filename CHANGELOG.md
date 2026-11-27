@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+- **Id labels no longer collapse a provisioning burst onto one string, and an ambiguous handle is
+  refused instead of guessed.** Pi session ids are UUIDv7, whose first 8 hex digits are only the top
+  32 bits of the creation time in milliseconds: every session created in the same ~65 s window shared
+  the printed label, and five peers here collided on `01a1b9ad`. A reader took that for the room being
+  unable to tell sessions apart, reported it as a routing failure, and delegated a fix to a Deployment
+  that needed nothing. Labels now carry the full millisecond prefix (`01a1b9ad-5aff`) and widen to the
+  whole id when two visible records still collide, so a label is never two things; the fallback name for
+  an unnamed session (`pi-2fb1582e`) is derived from the random tail because names are routing keys.
+  `agent` and `messageId` accept id prefixes, which previously resolved to whichever match sorted
+  first - a truncated handle could silently address the wrong peer or thread - and now return the
+  candidate list and ask for a longer prefix instead.
+
 - **Busy-session follow-ups no longer double-surface after an inbox read.** The old path handed a
   `followUp` to Pi while the current turn was still running. Pi queued it for later, but the agent
   could call `action=inbox` first and read the same message; the queued wake then arrived anyway,

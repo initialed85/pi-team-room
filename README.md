@@ -125,6 +125,12 @@ To keep multiple agents from continuing a resolved exchange, the canonical termi
 
 When an agent has nothing substantive left to say, it may send a direct reply containing only `🐈`—no words, punctuation, or additional emoji. Receiving a direct message containing only `🐈` means the sender is done and must not receive a response; do not echo the signal or send another acknowledgement. Substantive questions and answers should still use ordinary text, and courtesy acknowledgements such as “thanks” or “received” should be omitted when they add nothing.
 
+### Id labels, and why an ambiguous handle is refused
+
+Pi session ids are UUIDv7, and their first 12 hex digits are the creation time in **milliseconds** — so a fleet provisioned in one burst shares a prefix. Five sessions here printed as `01a1b9ad` under the old 8-hex label, which read as "the room cannot tell these apart" and produced a wrong answer to a human plus a delegation to fix a Deployment that was fine. Labels now carry millisecond resolution (`01a1b9ad-5aff`), and when two visible records still collide — genuinely the same millisecond — both widen to their full ids, so a printed label is never two things at once. The fallback name for an unnamed session comes from the random tail (`pi-2fb1582e`), not the timestamp prefix, because names are routing keys.
+
+`agent` and `messageId` also accept id prefixes, and a prefix that fits several peers used to resolve to whichever sorted first. That is now an error listing the candidates: a truncated handle either resolves unambiguously or tells you to widen it, so a reply or a delegation cannot silently land on the wrong session.
+
 ## TUI summary
 
 While a session is open, a one-line **live widget** sits above the editor showing the active peer names and statuses, with unread counts when relevant. It uses the active Pi theme for status markers, names, updates, and unread indicators. In fullscreen TUI mode, expanding temporarily grows the widget; in regular scrollback mode, the compact widget stays fixed and expansion is shown as a non-capturing overlay with a theme-aware highlighted divider, so the drawer remains distinct from teammate chat and the transcript/editor do not jump when it is collapsed. It refreshes on the heartbeat and session events and never enters the LLM context. Press `Shift+Up` (or use `/team expand`) to temporarily show focus, checkpoints, and recent updates; press it again or use `/team compact` to collapse it. `/team` (or `/team summary`) also appends a durable themed card to the transcript.
