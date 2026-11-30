@@ -998,6 +998,10 @@ try {
   for (let round = 0; round < 6; round += 1) {
     const responder = round % 2 === 0 ? lane : peerLane;
     const recipient = round % 2 === 0 ? peerLane : lane;
+    // A thread is a sequence of turns, and coalescing gives a session one wake per
+    // turn: whoever is about to send or receive settles first, so the next message
+    // lands as that round's wake instead of being held until some later turn.
+    for (const peer of new Set([responder, recipient])) await peer.handlers.agent_settled({}, peer.ctx);
     rounds.push(await call(responder, { action: "reply", messageId: pendingId, text: `round ${round}`, delivery: "steer" }));
     const recipientId = recipient.ctx.sessionManager.getSessionId();
     pendingId = await waitFor(`reply ${round} to land`, () => {
@@ -1179,6 +1183,9 @@ try {
     const ask = await call(asker, { action: "ask", agent: "sleeper", text: "does the room still push itself?" });
     assert.match(ask, /Question sent to sleeper/);
     await waitFor("the ask to wake the idle sleeper", () => wakeCalls().some((entry) => entry.message.content.includes("does the room still push")));
+    // That wake is a turn. Model it ending, or coalescing rightly refuses to stack a
+    // second wake on top of the one already in flight.
+    await sleeper.handlers.agent_settled({}, sleeper.ctx);
 
     // A typo in the knob must not turn wakes off: `aask` reads as the directed default.
     process.env.PI_TEAM_ROOM_WAKE = "aask";
@@ -1189,6 +1196,7 @@ try {
     // A reply into a live exchange wakes too.
     await call(sleeper, { action: "reply", messageId: typoId, text: "yes, and it is quieter now" });
     await waitFor("the reply to wake the asker", () => asker.sendCalls.some((entry) => entry.message?.content?.includes("quieter now")));
+    await asker.handlers.agent_settled({}, asker.ctx);
 
     // Acceptance check 2, other direction: nothing that is not a directed message may
     // start a turn. An update, a checkpoint and a remembered decision are all stored,
@@ -1256,6 +1264,8 @@ try {
     assert.ok(pendingBefore >= 20, "the whole parked burst is pending, none of it marked seen");
     const burstTurn = await sleeper.handlers.before_agent_start({ systemPrompt: "BASE" }, sleeper.ctx);
     assert.equal(burstTurn.message?.customType, "pi-team-room-attach", "the burst arrives once, attached");
+    assert.equal(burstTurn.message.details.turnOrigin, "peer", "an attachment carries a peer's message");
+    assert.equal(burstTurn.message.details.noReplyOk, false, "a parked ask still expects an answer");
     assert.match(burstTurn.message.content, new RegExp(`^${pendingBefore} teammate messages arrived without starting a turn, and 8 are attached so nothing is lost\.`), "one entry for the whole backlog");
     assert.equal((burstTurn.message.content.match(/^\- \[/gm) || []).length, 8, "cards are capped at the attachment budget");
     assert.match(burstTurn.message.content, new RegExp(`… and ${pendingBefore - 8} more; use team_room action=inbox\.`), "the remainder is named, not repeated");
@@ -1283,6 +1293,75 @@ try {
     process.env.PI_TEAM_ROOM_PULSE = "1";
     process.env.PI_TEAM_ROOM_WAKE = "1";
   }
+
+  // One wake per turn, and a wake that can end in nothing. This is the fix for "a
+  // wake has no nothing-to-say exit, and one wake becomes eight": pi-bot's worst 25
+  // minutes on record were one question restarted eight times, each restart
+  // re-running the greps from scratch and answering with a different number.
+  const kilo = makePeer("eeeeee03-1111-2222-3333-444444444444", "kilo", false, "/tmp/project-kilo");
+  const mike = makePeer("eeeeee04-1111-2222-3333-444444444444", "mike", true, "/tmp/project-mike");
+  await kilo.handlers.session_start({}, kilo.ctx);
+  await mike.handlers.session_start({}, mike.ctx);
+
+  await call(mike, { action: "ask", agent: "kilo", text: "first steer mid-turn", delivery: "steer" });
+  const firstInjection = await waitFor("first steer lands", () => kilo.sendCalls[0]);
+  assert.ok(firstInjection, "an explicit steer can still interrupt a working session once");
+  assert.equal(firstInjection.message.customType, "pi-team-room-wake");
+  assert.equal(firstInjection.message.details.turnOrigin, "peer", "the wake says what started the turn");
+  assert.equal(firstInjection.message.details.noReplyOk, false, "a question is not marked no-reply");
+  assert.match(firstInjection.message.content, /Turn origin: peer, reply may be expected/, "and says it in text a model can read");
+
+  await call(mike, { action: "ask", agent: "kilo", text: "second message mid-turn" });
+  // Including one the sender insists should interrupt. The sender's wish cannot buy a
+  // second injection into a turn that already has a wake - that is the restart the
+  // churn was made of - so this merges too.
+  await call(mike, { action: "ask", agent: "kilo", text: "third message asking to steer", delivery: "steer" });
+  // Several inbox polls run while the turn is still going. Before coalescing, each
+  // one injected and restarted the work in flight.
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 700));
+  assert.equal(kilo.sendCalls.length, 1, "a message arriving in a turn that already has a wake merges instead of restarting the work");
+  const held = JSON.parse(readFileSync(statePath, "utf8")).messages.filter((message) =>
+    message.text === "second message mid-turn" || message.text === "third message asking to steer");
+  assert.equal(held.length, 2, "both arrivals are stored");
+  assert.ok(held.every((message) => !message.deliveredAt), "merging holds the messages, it does not drop them");
+
+  kilo.setIdle(true);
+  await kilo.handlers.agent_settled({}, kilo.ctx);
+  const mergedWake = await waitFor("merged wake", () => kilo.sendCalls.find((entry) =>
+    entry.message?.content?.includes("second message mid-turn") && entry.message.content.includes("third message asking to steer")));
+  assert.ok(mergedWake, "both merged messages are delivered together when the turn ends");
+  assert.match(mergedWake.message.content, /2 queued messages/, "the batch says how many arrived, once");
+  assert.match(mergedWake.message.content, /merged into one wake rather than injected again mid-turn/, "and it says it merged");
+  assert.match(mergedWake.message.content, /answer them once, from the work you have already done/, "and says not to re-run the work");
+  assert.equal(mergedWake.options.deliverAs, "steer", "the merge keeps the sender's requested mode - what changed is that it lands at the turn boundary, once, instead of restarting the turn");
+  assert.equal(kilo.sendCalls.length, 2, "two arrivals in one turn cost one extra turn, not two");
+  // The merged wake is itself a turn, so its own settling is what lets the next
+  // peer message in.
+  await kilo.handlers.agent_settled({}, kilo.ctx);
+
+  // A wake with nothing in it that asks anything now says so, which is the exit a
+  // machine-started turn needed: do the work, publish nothing.
+  const askedTranscript = await call(kilo, { action: "ask", agent: "mike", text: "does the flag reach the transcript?" });
+  const askedTranscriptId = askedTranscript.match(/message id: ([0-9a-f-]+)/)[1];
+  await call(mike, { action: "reply", messageId: askedTranscriptId, text: "it is in details and in the first line" });
+  const replyWake = await waitFor("reply-only wake", () => kilo.sendCalls.find((entry) => entry.message?.content?.includes("it is in details and in the first line")));
+  assert.ok(replyWake, "a reply still reaches its peer");
+  assert.equal(replyWake.message.details.noReplyOk, true, "a reply-only wake says no answer is expected");
+  assert.match(replyWake.message.content, /Turn origin: peer, no reply expected/, "in the text, not only in details");
+  assert.match(replyWake.message.content, /end the turn without publishing to the user/, "and names the thing it replaces");
+  await kilo.handlers.agent_settled({}, kilo.ctx);
+
+  // The pulse rides on a turn that already exists; it cannot start one.
+  await call(kilo, { action: "update", text: "ambient status that must not start a turn" });
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 250));
+  const sendsBeforePulse = mike.sendCalls.length;
+  const pulseTurn = await mike.handlers.before_agent_start({ systemPrompt: "BASE" }, mike.ctx);
+  assert.equal(pulseTurn.message?.customType, "pi-team-room-pulse", "a peer's status arrives as the pushed pulse");
+  assert.equal(pulseTurn.message.details.turnOrigin, "pulse", "marked as ambient context");
+  assert.equal(pulseTurn.message.details.noReplyOk, true, "and never as something that must be answered");
+  assert.equal(mike.sendCalls.length, sendsBeforePulse, "a pulse injects nothing and starts no turn on its own");
+
+  for (const peer of [kilo, mike]) await peer.handlers.session_shutdown({}, peer.ctx);
 
   for (const peer of [asker, sleeper]) await peer.handlers.session_shutdown({}, peer.ctx);
 

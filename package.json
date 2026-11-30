@@ -1,6 +1,6 @@
 {
   "name": "pi-team-room",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "A quiet, machine-wide shared context room for peer Pi sessions",
   "keywords": ["pi-package"],

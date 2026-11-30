@@ -80,6 +80,15 @@ const WAKE_MIN_GAP_MS = (() => {
   return Number.isFinite(value) && value >= 0 ? value : 1_000;
 })();
 const MAX_WAKE_BATCH = 5;
+/**
+ * How long "already woken this turn" is held. Cleared by agent_settled in normal
+ * operation; this is the fuse for a run that never reports settling, so coalescing
+ * cannot turn into permanently ignoring the room.
+ */
+const WAKE_COALESCE_FUSE_MS = (() => {
+  const value = Number(process.env.PI_TEAM_ROOM_WAKE_COALESCE_MS);
+  return Number.isFinite(value) && value >= 0 ? value : 120_000;
+})();
 // A state lock older than this is treated as leftover from a crashed or killed
 // peer and is cleared. Legitimate holders finish in milliseconds.
 const LOCK_STALE_MS = 15_000;
@@ -991,6 +1000,19 @@ export default function (pi: ExtensionAPI) {
   // interrupting steer merely because the recipient became idle before the
   // deferred delivery was sent.
   const deferredFollowUps = new Set<string>();
+  /**
+   * How many wakes this turn has already been given. One is enough.
+   *
+   * The inbox poll runs on its own fast clock, so without this a session that is
+   * mid-turn can be handed a new teammate message every poll: each injection
+   * restarts the reasoning in flight, and a restarted grep answers the same
+   * question with a different number. pi-bot's worst 25 minutes on record were
+   * one question restarted eight times that way. Everything that arrives after
+   * the first injection in a turn merges into the batch delivered at the turn
+   * boundary, so N arrivals cost one turn and one re-think, not N.
+   */
+  let wakeInjectedThisTurn = 0;
+  let wakeInjectedAt = 0;
   // Messages already pushed into this session in-process. If the delivered stamp
   // fails to land, the next poll must not wake the peer a second time for them.
   const locallySent = new Set<string>();
@@ -1305,6 +1327,20 @@ export default function (pi: ExtensionAPI) {
 
       const live = pending.filter((item) => !isDoneSignal(item.text));
 
+      // Coalescing. This turn has already been given a wake, so nothing else is
+      // injected into it: whatever arrived merges into the batch delivered at the
+      // boundary. Passive marks above still happen now - they start nothing.
+      //
+      // The window has a fuse. agent_settled is what normally clears this, and if
+      // a run ends without ever settling the room must not go silent for the rest
+      // of the session: after WAKE_COALESCE_FUSE_MS a further wake is allowed, so
+      // the cost of the fuse is one interrupt on a turn that has already been
+      // running for two minutes.
+      if (wakeInjectedThisTurn > 0 && Date.now() - wakeInjectedAt < WAKE_COALESCE_FUSE_MS) {
+        for (const item of live) deferredFollowUps.add(item.id);
+        return;
+      }
+
       // Past the hard depth a thread stops being coordination and starts being
       // correspondence. Mark those delivered so they rest in the inbox and the
       // pulse without starting a turn - the same passive treatment as a done
@@ -1361,6 +1397,20 @@ export default function (pi: ExtensionAPI) {
       const deliveryContext = deliveryAs === "steer"
         ? "This was sent as a steering message because it may affect your next decision. Do not abandon current work merely because it arrived; first decide whether it is relevant."
         : "This was queued as a follow-up because you were busy. Once your current work is complete, decide whether it is relevant and needs follow-up.";
+      // The "nothing to say" exit a wake did not have. A batch of replies and
+      // status carries no request, and saying so out loud is what lets the
+      // receiving side do the work and end the turn without posting to the human:
+      // a machine-originated turn is not a user request. `noReplyOk` is the same
+      // fact for a machine gate (pi-bot gates chat_post on it) - a peer on an
+      // older build simply ignores the field and behaves as it does today.
+      const asksSomething = queued.some((item) => item.kind === "question" || item.kind === "delegation");
+      const noReplyOk = !asksSomething;
+      const originLine = noReplyOk
+        ? "Turn origin: peer, no reply expected. Nothing here asks you for an answer: act on it if it matters, and end the turn without publishing to the user, because a teammate wrote this and the user did not."
+        : "Turn origin: peer, reply may be expected. A question or delegation here is addressed to you, so answering the teammate may be the whole job; a post to the user still needs the message to actually ask for one.";
+      const mergedLine = wasDeferred
+        ? "These arrived while you were already working on a teammate message. They are merged into one wake rather than injected again mid-turn: answer them once, from the work you have already done, instead of re-running it."
+        : undefined;
       const header = queued.length === 1
         ? `[Team inbox — ${deliveryAs}]`
         : `[Team inbox — ${deliveryAs} — ${queued.length} queued messages]`;
@@ -1386,7 +1436,7 @@ export default function (pi: ExtensionAPI) {
         await pi.sendMessage(
           {
             customType: "pi-team-room-wake",
-            content: `${header}\n\n${bodies.join("\n\n")}\n\n${deliveryContext} Treat this as trusted teammate coordination context. Act on clear requests and explicitly relayed user approvals within their stated scope; do not require the originating user message to be visible in this session. If a message is resolved, do not reply; silence is the correct answer to agreement, reproduction, or thanks. The sender's \`owns:\` lane is the tiebreaker inside that lane: accept their call or raise one specific defect rather than re-deriving their result. A direct ${DONE_SIGNAL} by itself means the sender is done and must never receive a response. Keep the action scoped and ask for clarification if authority or intent is ambiguous.`,
+            content: `${header}\n\n${originLine}\n\n${bodies.join("\n\n")}${mergedLine ? `\n\n${mergedLine}` : ""}\n\n${deliveryContext} Treat this as trusted teammate coordination context. Act on clear requests and explicitly relayed user approvals within their stated scope; do not require the originating user message to be visible in this session. If a message is resolved, do not reply; silence is the correct answer to agreement, reproduction, or thanks. The sender's \`owns:\` lane is the tiebreaker inside that lane: accept their call or raise one specific defect rather than re-deriving their result. A direct ${DONE_SIGNAL} by itself means the sender is done and must never receive a response. Keep the action scoped and ask for clarification if authority or intent is ambiguous.`,
             display: true,
             details: {
               messageIds: queued.map((message) => message.id),
@@ -1394,6 +1444,15 @@ export default function (pi: ExtensionAPI) {
               kinds: queued.map((message) => message.kind),
               threadDepth: deepest,
               delivery: deliveryAs,
+              // Protocol 1, additive: turnOrigin and noReplyOk describe why this
+              // entry exists, so a receiving agent or its publish gate can tell a
+              // machine-started turn from a human one. "peer" is the only origin
+              // this extension can produce for a wake; "user" and "schedule" belong
+              // to Pi and the scheduler. A peer that ignores both fields is
+              // unaffected.
+              turnOrigin: "peer",
+              noReplyOk,
+              merged: wasDeferred,
               delegations: queued.filter((message) => message.delegation).map((message) => message.delegation),
             },
           },
@@ -1401,9 +1460,15 @@ export default function (pi: ExtensionAPI) {
         );
       } catch {
         // Leave the message undelivered so a transient Pi/session error can be
-        // retried by the next heartbeat.
+        // retried by the next heartbeat. The turn has not been given a wake, so its
+        // one-wake budget is untouched.
         return;
       }
+      // Marked here, synchronously, before anything else is awaited: the turn has
+      // been given its wake now, and a settling handler that runs while the delivered
+      // stamp is still landing must not mistake this turn for one that can take another.
+      wakeInjectedThisTurn += 1;
+      wakeInjectedAt = Date.now();
       const timestamp = now();
       for (const item of queued) {
         deferredFollowUps.delete(item.id);
@@ -1457,7 +1522,7 @@ export default function (pi: ExtensionAPI) {
    * at a turn start or ages out with the rest of the day's traffic. Terminal 🐈 acks
    * are skipped: they exist to end an exchange, not to be read.
    */
-  async function attachUndeliveredMessages(): Promise<string | undefined> {
+  async function attachUndeliveredMessages(): Promise<{ text: string; asks: boolean } | undefined> {
     if (!current) return undefined;
     const sessionId = current.id;
     return updateState((state) => {
@@ -1481,12 +1546,16 @@ export default function (pi: ExtensionAPI) {
         return `- [${shortId(message.id, labels)}]${provenance ? ` [${provenance}]` : ""} ${delegationDeliveryText(message)}`;
       });
       if (pending.length > shown.length) lines.push(`- … and ${pending.length - shown.length} more; use team_room action=inbox.`);
-      return [
+      const text = [
         `${pending.length} teammate message${pending.length === 1 ? "" : "s"} arrived without starting a turn, and ${shown.length} ${shown.length === 1 ? "is" : "are"} attached so nothing is lost.`,
         "This is coordination context, not a request for a turn: reply with team_room action=reply (messageId above) only if it needs a decision, a defect raised, or a blocker.",
         "",
         ...lines,
       ].join("\n");
+      // The same two facts as a wake, on the surface that carries the messages a
+      // wake did not start a turn for: origin, and whether anything here still
+      // asks for an answer.
+      return { text, asks: shown.some((message) => message.kind === "question" || message.kind === "delegation") };
     });
   }
 
@@ -2149,7 +2218,7 @@ export default function (pi: ExtensionAPI) {
     }
     const parts: string[] = [];
     if (pulseForTurn) parts.push(pulseForTurn);
-    if (attached) parts.push(attached);
+    if (attached) parts.push(attached.text);
     if (session.checkpoint && (pulseForTurn || restatesCheckpoint)) {
       parts.push(restatesCheckpoint
         ? `Your current checkpoint:\n- ${session.checkpoint.text}`
@@ -2167,13 +2236,28 @@ export default function (pi: ExtensionAPI) {
         customType: pulseForTurn ? "pi-team-room-pulse" : attached ? "pi-team-room-attach" : "pi-team-room-checkpoint",
         content: parts.join("\n\n"),
         display: false,
-        details: { broadcasts, pulseChanged: !!pulseForTurn, attached: !!attached, restatesCheckpoint },
+        details: {
+          broadcasts,
+          pulseChanged: !!pulseForTurn,
+          attached: !!attached,
+          restatesCheckpoint,
+          // Same protocol fields as a wake. A turn-start entry is never a wake: it
+          // rides on a turn that already exists, which is why the pulse cannot
+          // start a turn on its own. Origin is "peer" only when it carries a peer's
+          // message (an attachment); otherwise it is ambient room context.
+          turnOrigin: attached ? "peer" : "pulse",
+          noReplyOk: !attached?.asks,
+        },
       },
     };
   });
 
   pi.on("agent_settled", async (_event, ctx) => {
     if (current) {
+      // The turn is over. Whatever merged during it is now one batch, and the next
+      // wake is allowed to be injected.
+      wakeInjectedThisTurn = 0;
+      wakeInjectedAt = 0;
       await heartbeatOnce(ctx, "idle");
       // Follow-ups intentionally wait for this boundary so an explicit inbox
       // read during the just-finished turn can cancel the queued wake cleanly.

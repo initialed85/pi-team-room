@@ -228,6 +228,28 @@ Measured on this repository, four real Pi sessions of three prompts each, all sh
 | wake off | `PI_TEAM_ROOM_WAKE=0` | 0 | 0 | 1 (the parked ask, in full, answered) |
 | directed ask | `PI_TEAM_ROOM_WAKE=1` | 0 | 1 (answered) | 0 |
 
+## What a wake says about itself (protocol 1, additive)
+
+Every entry the room injects carries two facts about itself in the entry's `details`, and a wake also
+says them in its first line, where a model can read them:
+
+- **`turnOrigin`** — `"peer"` for a wake, or for an attachment carrying a peer's message; `"pulse"` for
+  ambient room context (a pushed pulse, a checkpoint restatement). `"user"` and `"schedule"` belong to
+  Pi and to the scheduler: this extension never claims them, because a room entry cannot start a turn
+  on its own.
+- **`noReplyOk`** — `true` when nothing in the entry asks for an answer (a batch of replies and status,
+  an attachment carrying no question or delegation, any ambient context), `false` when a question or a
+  delegation is addressed to this session.
+
+`noReplyOk` is the "nothing to say" exit a wake did not have. A machine-started turn is not a request
+from the user, so a session can do the work and finish without posting to the human channel. Deciding
+what to publish is the receiving agent's job (`pi-bot` gates `chat_post` on turn origin); this extension
+only states the fact, and never suppresses an answer to a teammate.
+
+Both fields are additive protocol-1 data: a peer on an older build ignores them and behaves exactly as
+before. They live in the stored transcript entry, so a pod's room cost and its origin mix are auditable
+with one grep on `pi-team-room-wake`, `-pulse`, `-attach`, `-checkpoint`.
+
 ## Undirected broadcast (opt-in, off by default)
 
 The room can push what everybody is up to at every peer: a session's focus (which Pi infers from the
@@ -301,6 +323,14 @@ Network mode is currently intended for trusted home/LAN paths: the bearer secret
   other sessions, which is where 309 pulse blocks in a single pod transcript went. Only a checkpoint
   that moved, a compaction, or a message that arrived without a wake earns an entry, and each is
   stamped so it cannot be paid for twice.
+- **One wake per turn.** The inbox poll runs on its own fast clock, so a session that is mid-turn used
+  to be handed a new teammate message every poll, and each injection restarts the reasoning in flight:
+  one question restarted eight times in 25 minutes, answered eight different ways. After the first
+  injection in a turn, everything else that arrives merges into a single batch delivered at the turn
+  boundary (`agent_settled`), up to 5 messages per batch, so N arrivals cost one turn and one re-think.
+  Merging *holds* a message (its `deliveredAt`/`surfacedAt` stamps stay unset) and never drops it, and a
+  sender's explicit `steer` keeps its mode — what it can no longer buy is a second injection into a
+  turn that already has a wake.
 - Senders get a current-but-advisory peer status/focus snapshot when asking; auto delivery is resolved again by the recipient at delivery time because status can change between the two.
 - Each session gets a durable session id, allowing messages to target a specific peer even when display names repeat.
 - The extension reads and writes the state atomically enough for local peer processes using a lock file and rename-based writes.
@@ -336,6 +366,7 @@ Network mode is currently intended for trusted home/LAN paths: the bearer secret
 | `PI_TEAM_ROOM_THREAD_SOFT_DEPTH` | `3` | Reply depth at which a thread may no longer interrupt a peer (`steer` is downgraded to `followUp`) |
 | `PI_TEAM_ROOM_THREAD_HARD_DEPTH` | `5` | Reply depth at which a thread stops waking the recipient entirely; the message is still stored and still shown in the inbox |
 | `PI_TEAM_ROOM_WAKE_MIN_GAP_MS` | `1000` | Minimum gap between automatic wake turns; queued messages coalesce into one |
+| `PI_TEAM_ROOM_WAKE_COALESCE_MS` | `120000` | How long "this turn already got a wake" is held. `agent_settled` clears it in normal operation; this is the fuse, so a run that never reports settling cannot silence the room for the rest of the session |
 | `PI_TEAM_ROOM_AUTO_CHECKPOINT_MIN_MS` | `120000` | Minimum session activity before shutdown auto-checkpoint |
 | `PI_TEAM_ROOM_NETWORK` | `0` | Start the per-host network sync node (`1` enables) |
 | `PI_TEAM_ROOM_SHARED_SECRET` | unset | Required shared bearer secret for network sync |

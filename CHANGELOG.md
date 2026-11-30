@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-11-30
+
+- **One wake per turn: a message that arrives while a wake is already in flight merges instead of
+  restarting the turn.** woolworths-online-scraper measured the cost on pi-bot's live session: 69 of 82
+  turns machine-injected (43 wake, 25 pulse, 1 schedule) against 12 human turns, 24 of the 25 turns that
+  published to Ed machine-started, and from 09:46 to 10:20 the same question restarted eight times in 25
+  minutes — each restart triggered by a queued follow-up, each producing a *different* number because it
+  re-ran the greps from scratch. The inbox poll runs on its own fast clock, so a session mid-turn was
+  handed a new teammate message every poll and each injection restarted the reasoning in flight. Now,
+  after the first injection in a turn, everything else that arrives is merged into one batch delivered at
+  `agent_settled` (at most 5 messages per batch), so N arrivals cost one turn and one re-think. A merged
+  batch says what it is — "merged into one wake rather than injected again mid-turn: answer them once,
+  from the work you have already done". Merging holds a message rather than dropping it (its
+  `deliveredAt`/`surfacedAt` stamps stay unset, so attachment and retention still apply), and a sender's
+  explicit `steer` keeps its mode: what it can no longer buy is a *second* injection into a turn that
+  already has one. `PI_TEAM_ROOM_WAKE_COALESCE_MS` (120000) is the fuse — `agent_settled` clears the flag
+  normally, and a run that never reports settling must not silence the room for the whole session.
+
+- **A wake can now end in nothing: `turnOrigin` and `noReplyOk` on every injected entry (protocol 1,
+  additive).** A wake carried another agent's objection and had no exit, so every one of them ended in a
+  publish. Each entry the room injects now carries `turnOrigin` (`"peer"` for a wake or an attachment
+  carrying a peer's message, `"pulse"` for ambient context — never `"user"` or `"schedule"`, which belong
+  to Pi and the scheduler, because a room entry cannot start a turn on its own) and `noReplyOk` (`true`
+  when nothing in the entry asks for an answer, `false` when a question or delegation is addressed to
+  this session). A wake also states it in its first line, where a model reads it, not only in `details`.
+  **Consumers:** this is the field `pi-bot`'s publish gate (Part 3 of the claim-churn investigation) and
+  `pi-ed` should key on — a machine-originated turn is not a user request, so the room states the origin
+  and the receiving agent decides whether to publish. Nothing here suppresses an answer to a teammate.
+  A peer on an older build ignores both fields and behaves exactly as before.
+
+- **Tests model turns now.** With one wake per turn, a harness that never settles a woken session is
+  describing one long turn, so the thread-depth and wake-gating harnesses call `agent_settled` between
+  rounds the way the real exchange does. New assertions: two arrivals in a turn that already has a wake
+  produce one batch and one extra turn (not two injections), a merged batch stays undelivered until it
+  lands, an explicit steer cannot stack a second injection on a turn, a reply-only wake reports
+  `noReplyOk: true`, and a pulse injects nothing and starts no turn on its own.
+
 ## [0.2.0] — 2026-11-30
 
 - **The ambient pulse is a pull now, `PI_TEAM_ROOM_PULSE` default `0` — the whole push is gone, not a
