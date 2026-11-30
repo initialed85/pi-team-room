@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFile, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -609,9 +609,20 @@ try {
 
   // A lock left behind by a killed peer must not stall the room.
   const staleLock = `${statePath}.lock`;
-  await writeFile(staleLock, "999999\n", { mode: 0o600 });
+  // Create and age it without an await in between, and take it exclusively: a
+  // peer's own write used to slip in after the create, and its cleanup unlink
+  // deleted the plant out from under the aging call.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      writeFileSync(staleLock, "999999\n", { mode: 0o600, flag: "wx" });
+      break;
+    } catch (error) {
+      if (error?.code !== "EEXIST" || attempt > 40) throw error;
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
+    }
+  }
   const longAgo = new Date(Date.now() - 60_000);
-  await utimes(staleLock, longAgo, longAgo);
+  utimesSync(staleLock, longAgo, longAgo);
   const staleStartedAt = Date.now();
   assert.match(await call(bravo, { action: "update", text: "recovered after a leftover lock" }), /Shared/);
   assert.ok(Date.now() - staleStartedAt < 1_000, "a stale lock is cleared instead of blocking writes");
@@ -844,12 +855,15 @@ try {
   // rewrite is suppressed. Idle sessions are *expected* to rewrite their record
   // on the presence clock - that is what keeps them advertised - so a measurement
   // overlapping a tick would be measuring liveness, not churn.
+  for (const peer of [...allPeers]) await peer.handlers.session_shutdown({}, peer.ctx);
   const churn = makePeer("17171717-1111-2222-3333-444444444444", "churn", true, "/tmp/project-churn");
   await churn.handlers.session_start({}, churn.ctx);
   await call(churn, { action: "pulse" });
   const settledInode = statSync(statePath).ino;
+  const burstStartedAt = Date.now();
   for (let index = 0; index < 12; index++) await call(churn, { action: "pulse" });
-  assert.equal(statSync(statePath).ino, settledInode, "a burst of pulse calls does not rewrite the shared state");
+  const burstMs = Date.now() - burstStartedAt;
+  assert.equal(statSync(statePath).ino, settledInode, `a burst of pulse calls does not rewrite the shared state (burst took ${burstMs}ms)`);
   await call(churn, { action: "focus", text: "measuring write churn" });
   assert.notEqual(statSync(statePath).ino, settledInode, "something a teammate could act on is written at once");
   const churnRecord = JSON.parse(readFileSync(statePath, "utf8")).sessions.find((session) => session.id === churn.ctx.sessionManager.getSessionId());
@@ -857,7 +871,7 @@ try {
 
   // The gate suppresses redundant rewrites, not liveness: a live idle session
   // still has to advertise itself, or peers keep showing a session that is there
-  // but silent. The harness presence clock is 500ms, so one tick must land.
+  // but silent. The harness presence clock is 1500ms, so one tick must land.
   const advertisedBefore = JSON.parse(readFileSync(statePath, "utf8")).sessions
     .find((session) => session.id === churn.ctx.sessionManager.getSessionId()).lastSeenAt;
   let advertisedAfter = advertisedBefore;
@@ -1098,6 +1112,71 @@ try {
   assert.equal(new Set(fallbackNames).size, 2, "two peers sharing an 8-hex prefix get different fallback names");
   assert.deepEqual(fallbackNames, ["pi-0000aa11", "pi-0000bb22"], "the fallback name comes from the random tail, not the timestamp prefix");
   for (const peer of unnamedPeers) await peer.handlers.session_shutdown({}, peer.ctx);
+
+  // --- The pushed pulse stops re-printing what delivery already sent -----------
+  // Measured on one long session: 338 injected pulse blocks, 1.44 MB of a 31.8 MB
+  // transcript, ~670 tokens per block, ~13k for the worst - and Ed's verdict that
+  // the pulse text was not buying anything. A direct message already arrives in
+  // full through the wake delivery path, so the preview is a second copy of text
+  // the model has already been given, re-read by every compaction.
+  const talker = makePeer("ddddddd1-1111-2222-3333-444444444444", "talker", true, "/tmp/project-talker");
+  const quiet = makePeer("ddddddd2-1111-2222-3333-444444444444", "quiet", true, "/tmp/project-quiet");
+  await talker.handlers.session_start({}, talker.ctx);
+  await quiet.handlers.session_start({}, quiet.ctx);
+
+  // Knob unset is the shipped default, and the pulse is byte-identical to before.
+  const firstAsk = await call(talker, { action: "ask", agent: "quiet", text: "what is the flaky test?" });
+  assert.match(firstAsk, /Question sent to quiet/);
+  assert.ok(!firstAsk.includes("focus:"), "a send confirmation no longer carries a focus the room cannot keep fresh");
+  assert.match(firstAsk, /owns: quiet/, "it still carries the lane and the target's status");
+  const defaultPush = await quiet.handlers.before_agent_start({ systemPrompt: "BASE" }, quiet.ctx);
+  assert.match(defaultPush.message.content, /New teammate messages:/, "with the knob unset the pushed pulse still previews messages");
+  assert.ok(defaultPush.message.content.includes("what is the flaky test"), "the default preview text is unchanged");
+
+  process.env.PI_TEAM_ROOM_PULSE_MESSAGES = "0";
+  try {
+    const secondAsk = await call(talker, { action: "ask", agent: "quiet", text: "second question, still delivered in full" });
+    assert.ok(!secondAsk.includes("focus:"), "the reply path drops the same field");
+    const reply = await call(quiet, { action: "reply", messageId: secondAsk.match(/message id: ([0-9a-f-]+)/)[1], text: "the flaky one, again" });
+    assert.match(reply, /Reply sent to talker/);
+    assert.ok(!reply.includes("focus:"), "a reply confirmation carries no stale focus either");
+
+    const quietPush = await quiet.handlers.before_agent_start({ systemPrompt: "BASE" }, quiet.ctx);
+    assert.ok(quietPush.message, "a room that gained a message still earns an injection");
+    assert.ok(!quietPush.message.content.includes("New teammate messages:"), "the preview section is gone from the pushed pulse");
+    assert.ok(!quietPush.message.content.includes("second question"), "no preview text is pushed while the knob is off");
+    assert.match(
+      quietPush.message.content,
+      /- talker \[[0-9a-f]{8}-[0-9a-f]{4}\] \((working|idle), \/tmp\/project-talker, owns: talker\)/,
+      "the peer list, its working/idle status and its lane are exactly what survives",
+    );
+    assert.match(
+      quietPush.message.content,
+      /unread teammate messages? \(previews off\): team_room action=inbox/,
+      "a message is never reachable only as a preview: the count points at the inbox",
+    );
+
+    // Acceptance check 3, checked before anything reads the inbox (an inbox read
+    // also stamps deliveredAt, which would hide where the message actually came
+    // from): delivery never depended on the preview.
+    const addressedToQuiet = () => JSON.parse(readFileSync(statePath, "utf8")).messages
+      .filter((message) => message.toSessionId === quiet.ctx.sessionManager.getSessionId());
+    await waitFor("both messages to be marked delivered", () => addressedToQuiet().every((message) => !!message.deliveredAt));
+    assert.equal(addressedToQuiet().length, 2, "both messages addressed here are stored in the room");
+    assert.ok(
+      quiet.sendCalls.some((entry) => entry.message?.content?.includes("second question")),
+      "the suppressed message was pushed to the session as a wake turn, not as a pulse preview",
+    );
+
+    // The knob governs the push, not the room. Pull order matters here: reading
+    // the inbox marks everything addressed here as read, so ask for the previews
+    // first.
+    assert.match(await call(quiet, { action: "pulse" }), /New teammate messages:/, "an explicit pulse pull still previews messages");
+    assert.match(await call(quiet, { action: "pulse" }), /second question/, "and it shows them in full, not as a count");
+    assert.match(await call(quiet, { action: "inbox" }), /second question/, "an explicit inbox pull still shows the messages in full");
+  } finally {
+    delete process.env.PI_TEAM_ROOM_PULSE_MESSAGES;
+  }
 
   // Let any heartbeat callbacks already in flight finish before removing the
   // temporary state directory.

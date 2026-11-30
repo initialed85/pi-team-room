@@ -78,6 +78,19 @@ const HISTORY_ENABLED = process.env.PI_SESSION_HISTORY !== "0";
 function broadcastsEnabled(): boolean {
   return process.env.PI_TEAM_ROOM_BROADCAST === "1";
 }
+// The pushed pulse used to preview every unread message. A direct message already
+// arrives in full through the wake delivery path, so the preview is the same text
+// a second time in the transcript - and it is re-read by every compaction. One
+// long session measured 338 pulse blocks: 1.44 MB of a 31.8 MB transcript, ~670
+// tokens per block, ~13k for the worst. With PI_TEAM_ROOM_PULSE_MESSAGES=0 the
+// push keeps the peer list (names, owns:, working/idle) and a one-line unread
+// pointer, so a message is never reachable *only* as a preview. Explicit pulls
+// (action=pulse, the inbox) are unaffected: asking for the room still gets the
+// room. Read per pulse, like the broadcast flag, so a session can change its mind
+// without a reload.
+function pulseMessagePreviewsEnabled(): boolean {
+  return process.env.PI_TEAM_ROOM_PULSE_MESSAGES !== "0";
+}
 // Reply chains are where two agents turn one finding into an all-night
 // correspondence. Each link is individually defensible - a refinement, a
 // reproduction, a caveat - so no prompt rule about "replying once" ever fires,
@@ -682,8 +695,10 @@ function delegationDeliveryText(message: TeamMessage): string {
 // wants the whole room, including the undirected broadcast. The pulse injected at
 // a turn start is a push, and while broadcasts are off it must carry only what
 // this session can act on: who is reachable and its own unread messages.
-function renderPulse(state: TeamRoomState, current: WorkSession, options: { includeBroadcasts?: boolean } = {}): string {
+function renderPulse(state: TeamRoomState, current: WorkSession, options: { includeBroadcasts?: boolean; pushed?: boolean } = {}): string {
   const includeBroadcasts = options.includeBroadcasts !== false;
+  // Only the push is negotiable: a pulse the session asked for shows the messages.
+  const includeMessagePreviews = options.pushed !== true || pulseMessagePreviewsEnabled();
   const sessions = activeSessions(state, current);
   const updates = relevantUpdates(state, current);
   const messages = unreadMessages(state, current);
@@ -706,11 +721,17 @@ function renderPulse(state: TeamRoomState, current: WorkSession, options: { incl
     for (const update of updates.slice(0, 4)) lines.push(`- ${update.sessionName}: ${update.text}`);
   }
   if (messages.length > 0) {
-    lines.push("", "New teammate messages:");
-    for (const message of messages.slice(0, 4)) {
-      lines.push(`- [${shortId(message.id, labels)}] ${message.fromName}: ${truncate(message.text, MAX_PULSE_MESSAGE_LENGTH)}${delegationInline(message)}`);
+    if (includeMessagePreviews) {
+      lines.push("", "New teammate messages:");
+      for (const message of messages.slice(0, 4)) {
+        lines.push(`- [${shortId(message.id, labels)}] ${message.fromName}: ${truncate(message.text, MAX_PULSE_MESSAGE_LENGTH)}${delegationInline(message)}`);
+      }
+      if (messages.length > 4) lines.push(`- … and ${messages.length - 4} more; use team_room action=inbox.`);
+    } else {
+      // A pointer, not a preview: the count is what tells a session the inbox is
+      // worth pulling when the text itself is no longer pushed to it.
+      lines.push("", `- ${messages.length} unread teammate message${messages.length === 1 ? "" : "s"} (previews off): team_room action=inbox`);
     }
-    if (messages.length > 4) lines.push(`- … and ${messages.length - 4} more; use team_room action=inbox.`);
   }
   const journal = recentJournal(state, current);
   if (journal.length > 0 && includeBroadcasts) {
@@ -1804,12 +1825,14 @@ export default function (pi: ExtensionAPI) {
       if (delegation) message.delegation = delegation;
       if (delivery !== "auto") message.delivery = delivery;
       state.messages.push(message);
-      const focus = target.focus || target.checkpoint?.text || "no focus recorded";
       const recommendation = target.status === "working" ? "followUp" : "steer";
       const selected = delivery === "auto" ? `${recommendation} (auto)` : delivery;
       const label = kind === "delegation" ? "Delegation sent" : "Question sent";
       const details = delegation ? ` [target: ${truncate(delegation.target, 120)}; scope: ${confirmationPreview(delegation.scope)}]` : "";
-      return `${label} to ${target.name} [${target.status}; owns: ${ownershipLabel(target)}; focus: ${truncate(focus, 120)}; delivery: ${selected}; message id: ${message.id}]${details}: ${confirmationPreview(clean)}`;
+      // No `focus:` here: with broadcasts off a peer's focus is a stale
+      // self-description rather than live state, and it is the longest field in
+      // the line. Status and lane are what a sender can act on.
+      return `${label} to ${target.name} [${target.status}; owns: ${ownershipLabel(target)}; delivery: ${selected}; message id: ${message.id}]${details}: ${confirmationPreview(clean)}`;
     });
   }
 
@@ -1870,7 +1893,6 @@ export default function (pi: ExtensionAPI) {
       if (delivery !== "auto") message.delivery = delivery;
       state.messages.push(message);
       const targetStatus = target?.status || "unknown";
-      const targetFocus = target?.focus || target?.checkpoint?.text || "focus unavailable";
       const recommendation = target?.status === "working" ? "followUp" : "steer";
       const requested = delivery === "auto" ? recommendation : delivery;
       // Say plainly what this reply will do to the recipient. A sender that
@@ -1887,7 +1909,7 @@ export default function (pi: ExtensionAPI) {
         : depth >= THREAD_SOFT_DEPTH
           ? ` Thread is ${depth} deep; prefer closing it over another round.`
           : "";
-      return `Reply sent to ${original.fromName} [${targetStatus}; owns: ${target ? ownershipLabel(target) : "unknown"}; focus: ${truncate(targetFocus, 120)}; delivery: ${effect}; thread depth: ${depth}; message id: ${message.id}]: ${confirmationPreview(clean)}${advice}`;
+      return `Reply sent to ${original.fromName} [${targetStatus}; owns: ${target ? ownershipLabel(target) : "unknown"}; delivery: ${effect}; thread depth: ${depth}; message id: ${message.id}]: ${confirmationPreview(clean)}${advice}`;
     });
   }
 
@@ -1976,7 +1998,7 @@ export default function (pi: ExtensionAPI) {
     const pulseAt = broadcasts ? now() : undefined;
     const paths = mentionedPaths(event.messageType === "user" ? event.prompt : undefined);
     const session = await ensureSession(ctx, "working", { paths, pulseAt });
-    const pulse = renderPulse(await readState(), session, { includeBroadcasts: broadcasts });
+    const pulse = renderPulse(await readState(), session, { includeBroadcasts: broadcasts, pushed: true });
     const pulseChanged = pulse !== lastPulse;
     // A checkpoint earns a full re-send when it moved since the last one, or
     // when a compaction dropped the earlier copy. Otherwise the model already

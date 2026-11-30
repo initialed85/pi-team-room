@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.1.3] — 2026-11-30
+
+- **The pushed pulse stopped printing message previews it had already delivered, behind
+  `PI_TEAM_ROOM_PULSE_MESSAGES` (default `1`, on).** A direct message already arrives in full through
+  the wake delivery path, so the preview section was a second copy of text the model had been given —
+  and it is re-read by every compaction. One long session measured 338 injected pulse blocks: 1.44 MB
+  of a 31.8 MB transcript, ~670 tokens per block, ~13k for the worst. Off, the push keeps the peer
+  list with `owns:` and `working`/`idle` status plus a one-line unread count, so a message is never
+  reachable *only* as a preview; explicit `pulse`/`inbox` pulls are unchanged. Send confirmations also
+  dropped their `focus:` field: with broadcasts off it is a stale self-description, and it was the
+  longest part of a line read on every send.
+
 - **Id labels no longer collapse a provisioning burst onto one string, and an ambiguous handle is
   refused instead of guessed.** Pi session ids are UUIDv7, whose first 8 hex digits are only the top
   32 bits of the creation time in milliseconds: every session created in the same ~65 s window shared
