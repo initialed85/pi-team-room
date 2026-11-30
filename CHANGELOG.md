@@ -2,6 +2,43 @@
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-11-30
+
+- **The ambient pulse is a pull now, `PI_TEAM_ROOM_PULSE` default `0` — the whole push is gone, not a
+  section of it.** Ed reversed the intent behind it: "once upon a time i wanted pi-team-room to like be
+  able to 'accidentally' loop in other teammates by essentially broadcasting what they were up to; i no
+  longer thing that's useful and i prefer that teammates just get asked to get involved, when needed,
+  but that's it." pi-bot measured what the old default cost one pod: 309 injected pulse blocks against
+  191 human messages, 0.68 MB of a 32.6 MB transcript (38% of everything injected), and 111 of 164
+  wakes landing on an already idle session. Awareness is now pulled (`action=pulse`, `action=inbox`,
+  `action=history`, `/team`); `PI_TEAM_ROOM_PULSE=1` restores the push. This supersedes and removes
+  `PI_TEAM_ROOM_PULSE_MESSAGES` from 0.1.3: one knob for the push rather than a knob for part of it.
+  A deliberate pull now advances the "since you were last here" stamp (only when it actually showed
+  updates, so a burst of pulls still writes nothing).
+
+- **A message that does not wake you is attached at your next turn, once.** With the push gone, the
+  messages the room deliberately keeps passive — held back by the wake gap, past the thread depth
+  limit, or everything in a `PI_TEAM_ROOM_WAKE=0` session — would have been reachable only by pulling
+  the inbox, which turns "do not interrupt" into "never told". They are now attached in full at the
+  next natural turn start, up to eight as cards with the remainder one named line pointing at the
+  inbox, marked with a new `surfacedAt` stamp that also stops a wake duplicating them; a wake
+  re-checks the stored record before sending, and a pushed preview skips text this session has already
+  been shown. Retention (`PI_TEAM_ROOM_MESSAGE_RETENTION_HOURS`, 24h) is the stated cap on how long
+  one can wait. A pushed pulse is the surface instead of an attachment when the push is on.
+
+- **Wakes are gated on message kind, explicitly.** `question`/`ask`, `delegation` and `reply` may start
+  a turn; nothing else can, as a named set in the delivery path rather than an incidental filter, so a
+  future record kind cannot leak into the wake path. `PI_TEAM_ROOM_WAKE` accepts `1` or `ask` (the same
+  directed set) and `0`/`off`; an unrecognised value (`aask`) reads as the directed default rather than
+  off, so a typo in a configmap cannot quiet a fleet. `surfacedAt` merges across network peers.
+
+- **Transcript entries are named for what they are**, so the room's cost is auditable rather than
+  inferred: `pi-team-room-pulse` (only with the push on), `pi-team-room-attach`,
+  `pi-team-room-checkpoint`, `pi-team-room-wake`. Four real Pi sessions of three prompts each, same
+  room: push on 3 pulse entries (2.2 KB); default 0 entries of any kind; `PI_TEAM_ROOM_WAKE=0` 0 wakes
+  and 1 attachment carrying the parked ask in full (and answered); directed ask with wakes on 1 wake
+  entry, answered. No message was dropped in any run.
+
 ## [0.1.3] — 2026-11-30
 
 - **The pushed pulse stopped printing message previews it had already delivered, behind

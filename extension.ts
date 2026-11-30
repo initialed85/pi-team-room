@@ -45,7 +45,32 @@ const INBOX_POLL_MS = (() => {
   const value = Number(process.env.PI_TEAM_ROOM_INBOX_MS);
   return Number.isFinite(value) && value >= 25 ? value : 1_000;
 })();
-const WAKE_ENABLED = process.env.PI_TEAM_ROOM_WAKE !== "0";
+// Wake behaviour is mode-selectable and kind-gated. PI_TEAM_ROOM_WAKE accepts:
+//   unset or `1` - directed traffic wakes a peer (question, delegation, reply):
+//                  what has always happened, and what Ed still wants.
+//   `ask`        - the same set, named explicitly for config that wants to say it.
+//   `0` / `off`  - nothing ever starts a turn; every message reaches the recipient
+//                  as context at its next natural turn instead.
+// An unrecognised value falls back to the directed default rather than turning
+// wakes off: a typo in a configmap must not silently stop a fleet coordinating.
+type WakeMode = "off" | "directed";
+function wakeMode(): WakeMode {
+  const value = (process.env.PI_TEAM_ROOM_WAKE ?? "").trim().toLowerCase();
+  if (value === "0" || value === "off" || value === "none" || value === "false") return "off";
+  return "directed";
+}
+
+/** The only kinds that may start a turn in a session that is not running one. */
+const WAKING_KINDS: ReadonlySet<MessageKind> = new Set<MessageKind>(["question", "delegation", "reply"]);
+
+/**
+ * How many never-surfaced messages one turn start attaches before pointing at the
+ * inbox. Eight, not fewer: with the ambient pulse off an attachment is the only
+ * surface these messages have, and a wake batch already carries five, so a smaller
+ * budget would make "delayed, not lost" mean "mostly never shown". Still bounded:
+ * each card is length-clipped and the remainder is one named line.
+ */
+const MAX_ATTACHED_MESSAGES = 8;
 // Minimum spacing between wake turns for one session. It used to be a hard
 // 20-second floor applied per message, so a peer that received a reply and a
 // delegation in quick succession was woken for one and waited 20 seconds for the
@@ -78,18 +103,18 @@ const HISTORY_ENABLED = process.env.PI_SESSION_HISTORY !== "0";
 function broadcastsEnabled(): boolean {
   return process.env.PI_TEAM_ROOM_BROADCAST === "1";
 }
-// The pushed pulse used to preview every unread message. A direct message already
-// arrives in full through the wake delivery path, so the preview is the same text
-// a second time in the transcript - and it is re-read by every compaction. One
-// long session measured 338 pulse blocks: 1.44 MB of a 31.8 MB transcript, ~670
-// tokens per block, ~13k for the worst. With PI_TEAM_ROOM_PULSE_MESSAGES=0 the
-// push keeps the peer list (names, owns:, working/idle) and a one-line unread
-// pointer, so a message is never reachable *only* as a preview. Explicit pulls
-// (action=pulse, the inbox) are unaffected: asking for the room still gets the
-// room. Read per pulse, like the broadcast flag, so a session can change its mind
-// without a reload.
-function pulseMessagePreviewsEnabled(): boolean {
-  return process.env.PI_TEAM_ROOM_PULSE_MESSAGES !== "0";
+// The ambient pulse is a pull, not a push. It used to describe every peer at every
+// turn start, which is what made "what is everyone doing" free to act on: one pod's
+// transcript carried 309 injected pulse blocks against 191 human messages (0.68 MB,
+// ~4.5% of the transcript, 38% of everything injected), and the previews inside
+// those blocks seeded sends that then cost wake turns. Ed's ruling: ambient peer
+// awareness is not worth the tokens - teammates should be asked in when needed.
+// So the room is pulled (action=pulse, action=inbox, action=history, /team) unless
+// PI_TEAM_ROOM_PULSE=1 restores the push. Read per turn start, like the broadcast
+// flag, so a session can change its mind without a reload. This supersedes
+// PI_TEAM_ROOM_PULSE_MESSAGES from v0.1.3: the whole push is now the knob.
+function pulsePushEnabled(): boolean {
+  return process.env.PI_TEAM_ROOM_PULSE === "1";
 }
 // Reply chains are where two agents turn one finding into an all-night
 // correspondence. Each link is individually defensible - a refinement, a
@@ -209,6 +234,8 @@ type TeamMessage = {
   delivery?: StoredMessageDelivery;
   readAt?: string;
   deliveredAt?: string;
+  /** The text has entered the recipient's context: a wake, or a turn-start attachment. */
+  surfacedAt?: string;
   // Stamped when the reply is created, from the parent's stamp, rather than
   // walked at delivery time. Messages are pruned after a day while a thread can
   // outlive its own ancestors, so a walk would silently reset a long argument's
@@ -493,6 +520,7 @@ interface MergeableRecord {
   updatedAt?: string;
   deliveredAt?: string;
   readAt?: string;
+  surfacedAt?: string;
 }
 
 function recordTime(record: MergeableRecord): number {
@@ -507,7 +535,7 @@ function recordTime(record: MergeableRecord): number {
 }
 
 function recordProgress(record: MergeableRecord): number {
-  return (record.deliveredAt ? 1 : 0) + (record.readAt ? 2 : 0);
+  return (record.deliveredAt ? 1 : 0) + (record.surfacedAt ? 2 : 0) + (record.readAt ? 4 : 0);
 }
 
 export function mergeById<T extends MergeableRecord>(left: T[], right: T[], limit: number): T[] {
@@ -668,6 +696,17 @@ function unreadMessages(state: TeamRoomState, current: WorkSession): TeamMessage
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
 }
 
+/**
+ * Unread *and* never shown. The pushed preview uses this rather than plain unread:
+ * a message that has already been attached or delivered as a wake is text this
+ * session's context already contains, and previewing it again is the duplication
+ * the attachment path exists to avoid. The widget badge keeps counting unread,
+ * surfaced or not, because its job is to say something is still unanswered.
+ */
+function unseenMessages(state: TeamRoomState, current: WorkSession): TeamMessage[] {
+  return unreadMessages(state, current).filter((message) => !message.surfacedAt);
+}
+
 function delegationInline(message: TeamMessage): string {
   const details = message.delegation;
   if (!details) return "";
@@ -695,13 +734,13 @@ function delegationDeliveryText(message: TeamMessage): string {
 // wants the whole room, including the undirected broadcast. The pulse injected at
 // a turn start is a push, and while broadcasts are off it must carry only what
 // this session can act on: who is reachable and its own unread messages.
-function renderPulse(state: TeamRoomState, current: WorkSession, options: { includeBroadcasts?: boolean; pushed?: boolean } = {}): string {
+function renderPulse(state: TeamRoomState, current: WorkSession, options: { includeBroadcasts?: boolean; skipSurfaced?: boolean } = {}): string {
   const includeBroadcasts = options.includeBroadcasts !== false;
-  // Only the push is negotiable: a pulse the session asked for shows the messages.
-  const includeMessagePreviews = options.pushed !== true || pulseMessagePreviewsEnabled();
   const sessions = activeSessions(state, current);
   const updates = relevantUpdates(state, current);
-  const messages = unreadMessages(state, current);
+  // The push skips what this session has already been shown; a pull is an explicit
+  // request to see the room, unread including the messages that arrived some other way.
+  const messages = options.skipSurfaced ? unseenMessages(state, current) : unreadMessages(state, current);
   const lines = ["Team pulse (machine-wide shared context):"];
   const labels = idLabels([...sessions.map((session) => session.id), ...messages.map((message) => message.id)]);
   const peers = sessions.filter((session) => session.id !== current.id);
@@ -721,17 +760,11 @@ function renderPulse(state: TeamRoomState, current: WorkSession, options: { incl
     for (const update of updates.slice(0, 4)) lines.push(`- ${update.sessionName}: ${update.text}`);
   }
   if (messages.length > 0) {
-    if (includeMessagePreviews) {
-      lines.push("", "New teammate messages:");
-      for (const message of messages.slice(0, 4)) {
-        lines.push(`- [${shortId(message.id, labels)}] ${message.fromName}: ${truncate(message.text, MAX_PULSE_MESSAGE_LENGTH)}${delegationInline(message)}`);
-      }
-      if (messages.length > 4) lines.push(`- … and ${messages.length - 4} more; use team_room action=inbox.`);
-    } else {
-      // A pointer, not a preview: the count is what tells a session the inbox is
-      // worth pulling when the text itself is no longer pushed to it.
-      lines.push("", `- ${messages.length} unread teammate message${messages.length === 1 ? "" : "s"} (previews off): team_room action=inbox`);
+    lines.push("", "New teammate messages:");
+    for (const message of messages.slice(0, 4)) {
+      lines.push(`- [${shortId(message.id, labels)}] ${message.fromName}: ${truncate(message.text, MAX_PULSE_MESSAGE_LENGTH)}${delegationInline(message)}`);
     }
+    if (messages.length > 4) lines.push(`- … and ${messages.length - 4} more; use team_room action=inbox.`);
   }
   const journal = recentJournal(state, current);
   if (journal.length > 0 && includeBroadcasts) {
@@ -1245,12 +1278,12 @@ export default function (pi: ExtensionAPI) {
     deliveryInFlight = true;
     try {
       if (!current) return;
-      if (!WAKE_ENABLED) return;
+      if (wakeMode() === "off") return;
       if (Date.now() - lastAutoWakeAt < WAKE_MIN_GAP_MS) return;
       const idle = ctx.isIdle();
       const pending = (await readState()).messages
         .filter((message) => message.toSessionId === current!.id && !message.deliveredAt && !locallySent.has(message.id) &&
-          (message.kind === "question" || message.kind === "delegation" || message.kind === "reply"))
+          WAKING_KINDS.has(message.kind))
         .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
       for (const id of deferredFollowUps) if (!pending.some((message) => message.id === id)) deferredFollowUps.delete(id);
       if (pending.length === 0) return;
@@ -1289,7 +1322,7 @@ export default function (pi: ExtensionAPI) {
         });
       }
 
-      const queued = live.filter((item) => !exhausted.some((skip) => skip.id === item.id)).slice(0, MAX_WAKE_BATCH);
+      let queued = live.filter((item) => !exhausted.some((skip) => skip.id === item.id)).slice(0, MAX_WAKE_BATCH);
       if (queued.length === 0) return;
       const deepest = Math.max(...queued.map((item) => threadDepthOf(settledState, item)));
       const budget = threadBudget(deepest);
@@ -1316,6 +1349,15 @@ export default function (pi: ExtensionAPI) {
         for (const item of queued) deferredFollowUps.add(item.id);
         return;
       }
+      // A turn start may have attached these while this delivery was being
+      // decided. Re-check before sending so a message is never surfaced twice -
+      // once as an attachment and once as a wake.
+      const freshState = await readState();
+      queued = queued.filter((item) => {
+        const stored = freshState.messages.find((message) => message.id === item.id);
+        return !!stored && !stored.deliveredAt && !stored.surfacedAt;
+      });
+      if (queued.length === 0) return;
       const deliveryContext = deliveryAs === "steer"
         ? "This was sent as a steering message because it may affect your next decision. Do not abandon current work merely because it arrived; first decide whether it is relevant."
         : "This was queued as a follow-up because you were busy. Once your current work is complete, decide whether it is relevant and needs follow-up.";
@@ -1370,7 +1412,11 @@ export default function (pi: ExtensionAPI) {
       if (locallySent.size > 400) for (const id of [...locallySent].slice(0, 200)) locallySent.delete(id);
       await updateState((state) => {
         for (const item of state.messages) {
-          if (queued.some((message) => message.id === item.id)) item.deliveredAt ??= timestamp;
+          if (queued.some((message) => message.id === item.id)) {
+            item.deliveredAt ??= timestamp;
+            // The text is now in this session's context. Nothing may show it again.
+            item.surfacedAt ??= timestamp;
+          }
         }
       });
       lastAutoWakeAt = Date.now();
@@ -1380,6 +1426,68 @@ export default function (pi: ExtensionAPI) {
     } finally {
       deliveryInFlight = false;
     }
+  }
+
+  /**
+   * A deliberate pull marks the room as seen, so the next pull is only what changed.
+   * Only a pull that actually showed updates earns a write: stamping an empty pull is
+   * exactly the shared-file churn this extension exists not to create, and a burst of
+   * pulls is a normal thing for a session to do.
+   */
+  async function stampPulledRoom(state: TeamRoomState, session: WorkSession): Promise<void> {
+    if (!current) return;
+    if (relevantUpdates(state, session).length === 0) return;
+    current = { ...session, lastPulseAt: now(), updatedAt: now(), lastSeenAt: now() };
+    await writeSessionRecord(current, { force: true });
+  }
+
+  /**
+   * Surface messages the room deliberately did not wake this session for: one
+   * suppressed by the wake gap, one held back because the thread is past its depth
+   * limit, anything at all in a session with PI_TEAM_ROOM_WAKE=0. With the ambient
+   * pulse off by default these would otherwise be reachable only by pulling the
+   * inbox, which would turn "do not start a turn" into "lose the message". Attaching
+   * them at the next natural turn costs a turn nobody had to start, and `surfacedAt`
+   * makes it happen exactly once per message.
+   *
+   * Bounded two ways, so this cannot become a standing cost: the number shown is
+   * MAX_ATTACHED_MESSAGES, the rest is one named line pointing at the inbox, and how
+   * long a message can sit at all is retention - messages are pruned after
+   * PI_TEAM_ROOM_MESSAGE_RETENTION_HOURS (24h by default), so one is either attached
+   * at a turn start or ages out with the rest of the day's traffic. Terminal 🐈 acks
+   * are skipped: they exist to end an exchange, not to be read.
+   */
+  async function attachUndeliveredMessages(): Promise<string | undefined> {
+    if (!current) return undefined;
+    const sessionId = current.id;
+    return updateState((state) => {
+      const pending = state.messages
+        .filter((message) => message.toSessionId === sessionId && !message.readAt && !message.surfacedAt && !isDoneSignal(message.text))
+        .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+      if (pending.length === 0) return undefined;
+      const shown = pending.slice(0, MAX_ATTACHED_MESSAGES);
+      const stamp = now();
+      for (const message of shown) {
+        message.surfacedAt ??= stamp;
+        message.deliveredAt ??= stamp;
+      }
+      const labels = idLabels(shown.map((message) => message.id));
+      const lines = shown.map((message) => {
+        const owns = (message.fromOwns ?? []).join(", ");
+        const depth = threadDepthOf(state, message);
+        const provenance = [owns ? `owns: ${owns}` : "", depth > 0 ? `thread: ${depth} deep` : "", message.deliveredAt ? "not a wake" : ""]
+          .filter(Boolean)
+          .join("; ");
+        return `- [${shortId(message.id, labels)}]${provenance ? ` [${provenance}]` : ""} ${delegationDeliveryText(message)}`;
+      });
+      if (pending.length > shown.length) lines.push(`- … and ${pending.length - shown.length} more; use team_room action=inbox.`);
+      return [
+        `${pending.length} teammate message${pending.length === 1 ? "" : "s"} arrived without starting a turn, and ${shown.length} ${shown.length === 1 ? "is" : "are"} attached so nothing is lost.`,
+        "This is coordination context, not a request for a turn: reply with team_room action=reply (messageId above) only if it needs a decision, a defect raised, or a blocker.",
+        "",
+        ...lines,
+      ].join("\n");
+    });
   }
 
   async function markRead(): Promise<void> {
@@ -1393,6 +1501,7 @@ export default function (pi: ExtensionAPI) {
         // Reading via /team inbox is an explicit delivery path. Do not leave a
         // manually inspected message eligible for a later duplicate auto-wake.
         message.deliveredAt ??= message.readAt ?? timestamp;
+        message.surfacedAt ??= message.readAt ?? timestamp;
       }
       state.sessions = state.sessions.map((item) => item.id === current!.id ? current! : item);
     });
@@ -1991,24 +2100,41 @@ export default function (pi: ExtensionAPI) {
     // prompt mentioned are folded into the same record, and the pulse render
     // goes through the cached read.
     const broadcasts = broadcastsEnabled();
-    // With broadcasts off the injected pulse does not carry updates, so it must
-    // not advance the "since you were last here" stamp either: stamping here
-    // would silently swallow updates published by sessions that do opt in before
-    // this one gets around to pulling them.
-    const pulseAt = broadcasts ? now() : undefined;
+    const pushPulse = pulsePushEnabled();
+    // Only a pushed pulse advances the "since you were last here" stamp: with the
+    // push off, a turn start has not shown anyone anything, and stamping here would
+    // swallow updates from sessions that do opt in to broadcasts. Explicit pulls
+    // stamp it themselves.
+    const pulseAt = pushPulse && broadcasts ? now() : undefined;
     const paths = mentionedPaths(event.messageType === "user" ? event.prompt : undefined);
     const session = await ensureSession(ctx, "working", { paths, pulseAt });
-    const pulse = renderPulse(await readState(), session, { includeBroadcasts: broadcasts, pushed: true });
-    const pulseChanged = pulse !== lastPulse;
+    let pulseForTurn: string | undefined;
+    if (pushPulse) {
+      const pulse = renderPulse(await readState(), session, { includeBroadcasts: broadcasts, skipSurfaced: true });
+      if (pulse !== lastPulse) {
+        pulseForTurn = pulse;
+        lastPulse = pulse;
+      }
+    }
+    // Anything that reached this session without starting a turn is attached here,
+    // once. With the ambient pulse off by default this is what keeps "do not wake"
+    // from becoming "never told". A pushed pulse already previews what arrived, so it
+    // is the surface instead: attaching the same text in the same turn would be the
+    // duplicate copy this extension exists to avoid.
+    const attached = pulseForTurn ? undefined : await attachUndeliveredMessages();
     // A checkpoint earns a full re-send when it moved since the last one, or
     // when a compaction dropped the earlier copy. Otherwise the model already
     // has it in context and the rest of the turn is cheaper for everyone.
     const restatesCheckpoint = !!session.checkpoint && (
       restockRoomContext || lastCheckpointShownAt !== session.checkpoint.updatedAt
     );
-    const roomUse = broadcasts
+    const roomUseParts = [broadcasts
       ? "Use team_room only for meaningful updates, questions, replies, checkpoints, decisions, or relevant history. Do not narrate routine file edits or test runs."
-      : "Undirected broadcasts are off here: do not publish updates or expect peer focus to arrive on its own. Use team_room only for directed questions, replies, and delegations, for your own checkpoint, or for history you deliberately pull. Do not narrate routine file edits or test runs.";
+      : "Undirected broadcasts are off here: do not publish updates or expect peer focus to arrive on its own. Use team_room only for directed questions, replies, and delegations, for your own checkpoint, or for history you deliberately pull. Do not narrate routine file edits or test runs."];
+    if (!pushPulse) {
+      roomUseParts.push("The ambient pulse is off (PI_TEAM_ROOM_PULSE unset): no peer status or message preview is appended at turn start, so pull the room with action=pulse, action=inbox, action=history, or /team when you need it. A teammate message that arrived without waking you is attached at your next turn start, so nothing is lost, only delayed.");
+    }
+    const roomUse = roomUseParts.join(" ");
     // Keep the system prompt stable: a volatile pulse here would change the
     // token prefix before the entire conversation history and force a full
     // prefill on every peer status/message change. The static protocol belongs
@@ -2016,28 +2142,32 @@ export default function (pi: ExtensionAPI) {
     // starting user/custom message so the existing prefix remains cacheable.
     const systemPrompt = `${event.systemPrompt}\n\n## Shared team room\n${TEAM_ROOM_PROTOCOL} ${roomUse}`;
     const staticOnly = { systemPrompt };
-    if (!pulseChanged && !restatesCheckpoint) {
+    if (!pulseForTurn && !attached && !restatesCheckpoint) {
       // Nothing new since the entry the model can already see. Appending another
       // copy is the cost that made a long session pay for the room forever.
       return staticOnly;
     }
     const parts: string[] = [];
-    if (pulseChanged) parts.push(pulse);
-    if (session.checkpoint) {
+    if (pulseForTurn) parts.push(pulseForTurn);
+    if (attached) parts.push(attached);
+    if (session.checkpoint && (pulseForTurn || restatesCheckpoint)) {
       parts.push(restatesCheckpoint
         ? `Your current checkpoint:\n- ${session.checkpoint.text}`
         : `Your checkpoint is unchanged since it was last shown (${session.checkpoint.updatedAt}).`);
     }
-    if (pulseChanged) lastPulse = pulse;
     if (restatesCheckpoint && session.checkpoint) lastCheckpointShownAt = session.checkpoint.updatedAt;
     restockRoomContext = false;
     return {
       systemPrompt,
       message: {
-        customType: "pi-team-room-pulse",
+        // The type says what the entry actually is, so a transcript audit can
+        // count the room's cost by kind instead of guessing: pulse (only when the
+        // push is on), attach (a message that arrived without a wake), checkpoint
+        // (a restatement after it moved or after a compaction).
+        customType: pulseForTurn ? "pi-team-room-pulse" : attached ? "pi-team-room-attach" : "pi-team-room-checkpoint",
         content: parts.join("\n\n"),
         display: false,
-        details: { broadcasts, pulseChanged, restatesCheckpoint },
+        details: { broadcasts, pulseChanged: !!pulseForTurn, attached: !!attached, restatesCheckpoint },
       },
     };
   });
@@ -2112,7 +2242,12 @@ export default function (pi: ExtensionAPI) {
       switch (params.action) {
         case "pulse": {
           const state = await readState();
-          return toolResult("pulse", renderPulse(state, session));
+          const rendered = renderPulse(state, session);
+          // A deliberate pull is a look at the room, so it advances the "since you
+          // were last here" stamp. With the ambient push off this is the only thing
+          // that moves it, and a pull shows updates whatever the broadcast flag says.
+          await stampPulledRoom(state, session);
+          return toolResult("pulse", rendered);
         }
         case "focus": {
           const owns = params.owns?.trim() ? parseOwnership(params.owns) : undefined;
@@ -2175,7 +2310,11 @@ export default function (pi: ExtensionAPI) {
       try {
         if (!subcommand || subcommand === "summary") {
           await appendSummaryCard(session);
-          ctx.ui.notify(renderPulse(await readState(), session), "info");
+          const teamState = await readState();
+          ctx.ui.notify(renderPulse(teamState, session), "info");
+          // `/team` is a deliberate pull, so it advances the same stamp action=pulse
+          // does. See stampPulledRoom.
+          await stampPulledRoom(teamState, session);
           await refreshWidget(ctx);
           return;
         }

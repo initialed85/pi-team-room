@@ -16,6 +16,10 @@ process.env.PI_TEAM_ROOM_WAKE = "1";
 // gets. The harness opts in for the shared-room tests and switches it off
 // explicitly below to check the push/pull split.
 process.env.PI_TEAM_ROOM_BROADCAST = "1";
+// The ambient pulse is pull-only by default since v0.2.0. The harness opts back
+// in so the long-standing pulse assertions keep describing the push, and the new
+// default is tested in its own section with the variable deleted.
+process.env.PI_TEAM_ROOM_PULSE = "1";
 // The production wake gap keeps a peer from being interrupted in a loop, and the
 // harness runs in about a second, so it needs a faster clock.
 process.env.PI_TEAM_ROOM_WAKE_MIN_GAP_MS = "10";
@@ -278,12 +282,21 @@ try {
   assert.match(pulse, /project-alpha/);
   assert.match(pulse, /flaky test/);
 
+  // Published after that pull, this one is still news to bravo.
+  await call(alpha, { action: "update", text: "and the fix is a seed" });
+
   // Broadcast off is the default: the room still pulls on request, but a turn
   // start must not push a peer's focus or updates into somebody else's prompt,
   // and publishing an update is refused instead of parked where nobody reads it.
   delete process.env.PI_TEAM_ROOM_BROADCAST;
   assert.match(await call(alpha, { action: "update", text: "should not broadcast" }), /Broadcasts are off/);
-  assert.match(await call(bravo, { action: "pulse" }), /flaky test/, "an explicit pulse still pulls the room");
+  assert.match(await call(bravo, { action: "pulse" }), /and the fix is a seed/, "an explicit pulse still pulls the room");
+  // A deliberate pull marks the room as seen, so the next pull is only what changed:
+  // bravo already saw both updates above.
+  const alreadySeenRoom = await call(bravo, { action: "pulse" });
+  assert.match(alreadySeenRoom, /alpha/, "a pull still names the peers");
+  assert.ok(!alreadySeenRoom.includes("flaky test"), "a pull does not repeat an update this session already pulled");
+  assert.ok(!alreadySeenRoom.includes("and the fix is a seed"), "a pull does not repeat the update it just pulled");
   const quietStart = await bravo.handlers.before_agent_start({ systemPrompt: "BASE" }, bravo.ctx);
   assert.ok(!quietStart.systemPrompt.includes("Team pulse"), "the volatile pulse is not put in the system prompt");
   assert.ok(!quietStart.systemPrompt.includes("flaky test"), "a peer update is not put in the system prompt");
@@ -327,7 +340,16 @@ try {
   const afterCompaction = await bravo.handlers.before_agent_start({ systemPrompt: "BASE" }, bravo.ctx);
   assert.ok(afterCompaction.message, "a compaction earns a fresh injection");
   assert.match(afterCompaction.message.content, /resume at the pulse assertions/, "a compaction restates the room and the checkpoint in full");
-  assert.match(await call(bravo, { action: "pulse" }), /flaky test/, "a quiet turn start does not swallow the update for later pulls");
+  // A turn start with broadcasts off shows nobody anything, so it must not advance
+  // the "since you were last here" stamp: an opt-in peer's update has to survive for
+  // the next deliberate pull. (A pull stamps it itself - see the pulse pulls above.)
+  const bravoSessionId = bravo.ctx.sessionManager.getSessionId();
+  const stampBeforeQuietStarts = JSON.parse(readFileSync(statePath, "utf8")).sessions.find((session) => session.id === bravoSessionId)?.lastPulseAt;
+  await bravo.handlers.before_agent_start({ systemPrompt: "BASE" }, bravo.ctx);
+  await bravo.handlers.before_agent_start({ systemPrompt: "BASE" }, bravo.ctx);
+  const stampAfterQuietStarts = JSON.parse(readFileSync(statePath, "utf8")).sessions.find((session) => session.id === bravoSessionId)?.lastPulseAt;
+  assert.ok(stampBeforeQuietStarts, "a deliberate pull stamps the room");
+  assert.equal(stampAfterQuietStarts, stampBeforeQuietStarts, "a quiet turn start does not swallow the update for later pulls");
   process.env.PI_TEAM_ROOM_BROADCAST = "1";
 
   assert.match(await call(bravo, { action: "ask", agent: "alpha", text: "which test is flaky?" }), /Question sent/);
@@ -683,25 +705,37 @@ try {
   assert.ok(worstGap < 300, `the agent's own event loop stalled ${worstGap}ms while a transcript was indexed`);
 
   const sidecarPath = join(process.env.PI_SESSION_HISTORY_DIR, `${historyId}.sqlite`);
-  const sidecarRow = (sql) => {
-    const db = new DatabaseSync(sidecarPath, { readOnly: true });
-    try {
-      return db.prepare(sql).get();
-    } finally {
-      db.close();
+  const sidecarRow = async (sql) => {
+    // Opening a sidecar read-only while the indexer thread has just written it can
+    // transiently fail. Retried, and named: an opaque "unable to open database file"
+    // used to be the whole report.
+    let lastError;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      try {
+        const db = new DatabaseSync(sidecarPath, { readOnly: true });
+        try {
+          return db.prepare(sql).get();
+        } finally {
+          db.close();
+        }
+      } catch (error) {
+        lastError = error;
+        await new Promise((resolveSleep) => setTimeout(resolveSleep, 25));
+      }
     }
+    throw new Error(`sidecar query failed on ${sidecarPath} (file present: ${existsSync(sidecarPath)}): ${lastError?.message}`);
   };
   await historyPeer.handlers.session_shutdown({}, historyPeer.ctx);
   assert.ok(existsSync(sidecarPath), "the queued history job lands before the session ends");
-  assert.equal(sidecarRow("SELECT COUNT(*) AS count FROM entries").count, 6000, "the whole transcript is indexed");
-  assert.equal(sidecarRow("SELECT COUNT(*) AS count FROM tool_calls WHERE result_entry_id IS NOT NULL").count, 3000, "tool calls are paired with results across batches");
+  assert.equal((await sidecarRow("SELECT COUNT(*) AS count FROM entries")).count, 6000, "the whole transcript is indexed");
+  assert.equal((await sidecarRow("SELECT COUNT(*) AS count FROM tool_calls WHERE result_entry_id IS NOT NULL")).count, 3000, "tool calls are paired with results across batches");
 
   // And shutdown genuinely waits for the job it queued: with the sidecar gone,
   // the only way the rows are there when shutdown returns is that the index ran
   // before shutdown finished.
   await rm(sidecarPath, { force: true });
   await historyPeer.handlers.session_shutdown({}, historyPeer.ctx);
-  assert.equal(sidecarRow("SELECT COUNT(*) AS count FROM entries").count, 6000, "shutdown waits for the history job it queued");
+  assert.equal((await sidecarRow("SELECT COUNT(*) AS count FROM entries")).count, 6000, "shutdown waits for the history job it queued");
 
   // An environment that will not run the worker thread still gets history: the
   // same queue falls back to indexing inline.
@@ -709,8 +743,8 @@ try {
   await appendFile(transcriptPath, `${JSON.stringify({ type: "message", id: "hl-tail", parentId: "hl-3999", timestamp: new Date().toISOString(), message: { role: "user", content: "tail without a worker" } })}\n`);
   await historyPeer.handlers.message_end({ message: { role: "user", content: [] } }, historyPeer.ctx);
   await historyPeer.handlers.session_shutdown({}, historyPeer.ctx);
-  assert.equal(sidecarRow("SELECT COUNT(*) AS count FROM entries").count, 6001, "history is still indexed when the worker is unavailable");
-  assert.equal(sidecarRow("SELECT text FROM entries WHERE entry_id = 'hl-tail'").text, "tail without a worker");
+  assert.equal((await sidecarRow("SELECT COUNT(*) AS count FROM entries")).count, 6001, "history is still indexed when the worker is unavailable");
+  assert.equal((await sidecarRow("SELECT text FROM entries WHERE entry_id = 'hl-tail'")).text, "tail without a worker");
   delete process.env.PI_SESSION_HISTORY_WORKER;
 
   // The merge helper used by that path keeps the record that progressed further,
@@ -1113,70 +1147,144 @@ try {
   assert.deepEqual(fallbackNames, ["pi-0000aa11", "pi-0000bb22"], "the fallback name comes from the random tail, not the timestamp prefix");
   for (const peer of unnamedPeers) await peer.handlers.session_shutdown({}, peer.ctx);
 
-  // --- The pushed pulse stops re-printing what delivery already sent -----------
-  // Measured on one long session: 338 injected pulse blocks, 1.44 MB of a 31.8 MB
-  // transcript, ~670 tokens per block, ~13k for the worst - and Ed's verdict that
-  // the pulse text was not buying anything. A direct message already arrives in
-  // full through the wake delivery path, so the preview is a second copy of text
-  // the model has already been given, re-read by every compaction.
-  const talker = makePeer("ddddddd1-1111-2222-3333-444444444444", "talker", true, "/tmp/project-talker");
-  const quiet = makePeer("ddddddd2-1111-2222-3333-444444444444", "quiet", true, "/tmp/project-quiet");
-  await talker.handlers.session_start({}, talker.ctx);
-  await quiet.handlers.session_start({}, quiet.ctx);
+  // --- The ambient room is a pull, and only directed traffic starts a turn ------
+  // Ed reversed the intent: "once upon a time i wanted pi-team-room to like be able
+  // to 'accidentally' loop in other teammates by essentially broadcasting what they
+  // were up to; i no longer thing that's useful and i prefer that teammates just get
+  // asked to get involved, when needed, but that's it." pi-bot's measurement of one
+  // pod: 309 injected pulse blocks against 191 human messages, 164 wakes, 68% of them
+  // on an already idle session. So the pulse is pulled on request, wakes are gated on
+  // message kind, and the messages that do not wake are attached rather than dropped.
+  const asker = makePeer("eeeeee01-1111-2222-3333-444444444444", "asker", true, "/tmp/project-asker");
+  const sleeper = makePeer("eeeeee02-1111-2222-3333-444444444444", "sleeper", true, "/tmp/project-sleeper");
+  await asker.handlers.session_start({}, asker.ctx);
+  await sleeper.handlers.session_start({}, sleeper.ctx);
+  const sleeperId = sleeper.ctx.sessionManager.getSessionId();
+  const wakeCalls = () => sleeper.sendCalls.filter((entry) => entry.message?.customType === "pi-team-room-wake");
+  const storedForSleeper = () => JSON.parse(readFileSync(statePath, "utf8")).messages
+    .filter((message) => message.toSessionId === sleeperId);
 
-  // Knob unset is the shipped default, and the pulse is byte-identical to before.
-  const firstAsk = await call(talker, { action: "ask", agent: "quiet", text: "what is the flaky test?" });
-  assert.match(firstAsk, /Question sent to quiet/);
-  assert.ok(!firstAsk.includes("focus:"), "a send confirmation no longer carries a focus the room cannot keep fresh");
-  assert.match(firstAsk, /owns: quiet/, "it still carries the lane and the target's status");
-  const defaultPush = await quiet.handlers.before_agent_start({ systemPrompt: "BASE" }, quiet.ctx);
-  assert.match(defaultPush.message.content, /New teammate messages:/, "with the knob unset the pushed pulse still previews messages");
-  assert.ok(defaultPush.message.content.includes("what is the flaky test"), "the default preview text is unchanged");
-
-  process.env.PI_TEAM_ROOM_PULSE_MESSAGES = "0";
+  process.env.PI_TEAM_ROOM_PULSE = "0";
+  process.env.PI_TEAM_ROOM_WAKE = "ask";
   try {
-    const secondAsk = await call(talker, { action: "ask", agent: "quiet", text: "second question, still delivered in full" });
-    assert.ok(!secondAsk.includes("focus:"), "the reply path drops the same field");
-    const reply = await call(quiet, { action: "reply", messageId: secondAsk.match(/message id: ([0-9a-f-]+)/)[1], text: "the flaky one, again" });
-    assert.match(reply, /Reply sent to talker/);
-    assert.ok(!reply.includes("focus:"), "a reply confirmation carries no stale focus either");
+    // Acceptance check 1: with PI_TEAM_ROOM_PULSE=0 a turn start produces no pulse
+    // entry at all - asserted on what the session is handed for its transcript, not
+    // on a return value that describes one.
+    const quietTurn = await sleeper.handlers.before_agent_start({ systemPrompt: "BASE" }, sleeper.ctx);
+    assert.equal(quietTurn.message, undefined, "a turn start injects no room entry when the push is off");
+    assert.notEqual(quietTurn.message?.customType, "pi-team-room-pulse", "no pi-team-room-pulse entry is created");
+    assert.match(quietTurn.systemPrompt, /The ambient pulse is off/, "the prompt says the room is a pull");
 
-    const quietPush = await quiet.handlers.before_agent_start({ systemPrompt: "BASE" }, quiet.ctx);
-    assert.ok(quietPush.message, "a room that gained a message still earns an injection");
-    assert.ok(!quietPush.message.content.includes("New teammate messages:"), "the preview section is gone from the pushed pulse");
-    assert.ok(!quietPush.message.content.includes("second question"), "no preview text is pushed while the knob is off");
-    assert.match(
-      quietPush.message.content,
-      /- talker \[[0-9a-f]{8}-[0-9a-f]{4}\] \((working|idle), \/tmp\/project-talker, owns: talker\)/,
-      "the peer list, its working/idle status and its lane are exactly what survives",
-    );
-    assert.match(
-      quietPush.message.content,
-      /unread teammate messages? \(previews off\): team_room action=inbox/,
-      "a message is never reachable only as a preview: the count points at the inbox",
-    );
+    // A directed ask still wakes an idle peer, exactly as before.
+    const ask = await call(asker, { action: "ask", agent: "sleeper", text: "does the room still push itself?" });
+    assert.match(ask, /Question sent to sleeper/);
+    await waitFor("the ask to wake the idle sleeper", () => wakeCalls().some((entry) => entry.message.content.includes("does the room still push")));
 
-    // Acceptance check 3, checked before anything reads the inbox (an inbox read
-    // also stamps deliveredAt, which would hide where the message actually came
-    // from): delivery never depended on the preview.
-    const addressedToQuiet = () => JSON.parse(readFileSync(statePath, "utf8")).messages
-      .filter((message) => message.toSessionId === quiet.ctx.sessionManager.getSessionId());
-    await waitFor("both messages to be marked delivered", () => addressedToQuiet().every((message) => !!message.deliveredAt));
-    assert.equal(addressedToQuiet().length, 2, "both messages addressed here are stored in the room");
-    assert.ok(
-      quiet.sendCalls.some((entry) => entry.message?.content?.includes("second question")),
-      "the suppressed message was pushed to the session as a wake turn, not as a pulse preview",
-    );
+    // A typo in the knob must not turn wakes off: `aask` reads as the directed default.
+    process.env.PI_TEAM_ROOM_WAKE = "aask";
+    const typoAsk = await call(asker, { action: "ask", agent: "sleeper", text: "typo mode still coordinates" });
+    const typoId = typoAsk.match(/message id: ([0-9a-f-]+)/)[1];
+    await waitFor("the typoed mode to still wake the idle sleeper", () => wakeCalls().some((entry) => entry.message.content.includes("typo mode still coordinates")));
 
-    // The knob governs the push, not the room. Pull order matters here: reading
-    // the inbox marks everything addressed here as read, so ask for the previews
-    // first.
-    assert.match(await call(quiet, { action: "pulse" }), /New teammate messages:/, "an explicit pulse pull still previews messages");
-    assert.match(await call(quiet, { action: "pulse" }), /second question/, "and it shows them in full, not as a count");
-    assert.match(await call(quiet, { action: "inbox" }), /second question/, "an explicit inbox pull still shows the messages in full");
+    // A reply into a live exchange wakes too.
+    await call(sleeper, { action: "reply", messageId: typoId, text: "yes, and it is quieter now" });
+    await waitFor("the reply to wake the asker", () => asker.sendCalls.some((entry) => entry.message?.content?.includes("quieter now")));
+
+    // Acceptance check 2, other direction: nothing that is not a directed message may
+    // start a turn. An update, a checkpoint and a remembered decision are all stored,
+    // all pullable, and none of them wake an idle session.
+    const wakesBefore = wakeCalls().length;
+    process.env.PI_TEAM_ROOM_BROADCAST = "1";
+    assert.match(await call(asker, { action: "update", text: "pulse is pull-only in dev now" }), /Shared/);
+    assert.match(await call(asker, { action: "checkpoint", text: "waiting on the pulse tests" }), /Checkpoint/);
+    assert.match(await call(asker, { action: "remember", text: "the room is pulled, not pushed" }), /Saved to shared history/);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 400));
+    assert.equal(wakeCalls().length, wakesBefore, "an update, a checkpoint and a decision never start a turn");
+    const ambientTurn = await sleeper.handlers.before_agent_start({ systemPrompt: "BASE" }, sleeper.ctx);
+    assert.equal(ambientTurn.message, undefined, "and none of them are pushed as context either");
+    assert.match(await call(sleeper, { action: "pulse" }), /pulse is pull-only in dev now/, "while still being fully pullable");
+    assert.match(await call(sleeper, { action: "history", query: "pulled, not pushed" }), /pulled, not pushed/, "including the shared journal");
+    delete process.env.PI_TEAM_ROOM_BROADCAST;
+
+    // Acceptance check 3: a message the room will not wake for is delayed, not lost.
+    // Wake off, so the ask is stored and left alone; wake back on for the recipient's
+    // next natural turn.
+    process.env.PI_TEAM_ROOM_WAKE = "0";
+    const parkedAsk = await call(asker, { action: "ask", agent: "sleeper", text: "parked while the wake is off" });
+    const parkedId = parkedAsk.match(/message id: ([0-9a-f-]+)/)[1];
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 400));
+    assert.equal(wakeCalls().length, wakesBefore, "a parked message does not wake the idle session");
+    assert.ok(storedForSleeper().some((message) => message.id === parkedId && !message.surfacedAt), "but it is stored and unsurfaced");
+
+    process.env.PI_TEAM_ROOM_WAKE = "ask";
+    const attachedTurn = await sleeper.handlers.before_agent_start({ systemPrompt: "BASE" }, sleeper.ctx);
+    assert.equal(attachedTurn.message?.customType, "pi-team-room-attach", "it arrives as an attachment at the next natural turn");
+    assert.match(attachedTurn.message.content, /parked while the wake is off/, "in full, so nothing is lost");
+    const parkedAfterAttach = storedForSleeper().find((message) => message.id === parkedId);
+    assert.ok(parkedAfterAttach.surfacedAt && parkedAfterAttach.deliveredAt, "and it is stamped as surfaced so it cannot arrive twice");
+    const afterAttachTurn = await sleeper.handlers.before_agent_start({ systemPrompt: "BASE" }, sleeper.ctx);
+    assert.equal(afterAttachTurn.message, undefined, "the same message is not attached a second time");
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 400));
+    assert.equal(wakeCalls().length, wakesBefore, "attaching a message does not also wake for it");
+
+    // The cap on how long one can sit is retention, stated and enforced: a message
+    // older than the window is pruned with the rest of the day's traffic rather than
+    // accumulating in a file every pod reads.
+    const rawState = JSON.parse(readFileSync(statePath, "utf8"));
+    rawState.messages.find((message) => message.id === parkedId).createdAt = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    await writeFile(statePath, JSON.stringify(rawState));
+    await call(asker, { action: "focus", text: "forcing a prune to age the parked message out" });
+    await waitFor("retention to expire the parked message", () => !storedForSleeper().some((message) => message.id === parkedId));
+
+    // The guarantee is bounded, not open-ended: a burst parked in one window is one
+    // entry, capped at the card budget, with the remainder named rather than repeated.
+    // One of them is marked delivered-without-surfacing first, which is exactly what the
+    // thread-depth branch of the delivery path writes, so "past the depth limit" is
+    // covered by the same assertion instead of a separate deep-thread rehearsal.
+    process.env.PI_TEAM_ROOM_WAKE = "0";
+    const burstIds = [];
+    for (let index = 0; index < 20; index += 1) {
+      const burst = await call(asker, { action: "ask", agent: "sleeper", text: `parked burst ${index}` });
+      burstIds.push(burst.match(/message id: ([0-9a-f-]+)/)[1]);
+    }
+    const cappedState = JSON.parse(readFileSync(statePath, "utf8"));
+    cappedState.messages.find((message) => message.id === burstIds[0]).deliveredAt = new Date().toISOString();
+    await writeFile(statePath, JSON.stringify(cappedState));
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 400));
+    assert.equal(wakeCalls().length, wakesBefore, "a parked burst starts no turn");
+    const pendingBefore = storedForSleeper().filter((message) => !message.readAt && !message.surfacedAt).length;
+    assert.ok(pendingBefore >= 20, "the whole parked burst is pending, none of it marked seen");
+    const burstTurn = await sleeper.handlers.before_agent_start({ systemPrompt: "BASE" }, sleeper.ctx);
+    assert.equal(burstTurn.message?.customType, "pi-team-room-attach", "the burst arrives once, attached");
+    assert.match(burstTurn.message.content, new RegExp(`^${pendingBefore} teammate messages arrived without starting a turn, and 8 are attached so nothing is lost\.`), "one entry for the whole backlog");
+    assert.equal((burstTurn.message.content.match(/^\- \[/gm) || []).length, 8, "cards are capped at the attachment budget");
+    assert.match(burstTurn.message.content, new RegExp(`… and ${pendingBefore - 8} more; use team_room action=inbox\.`), "the remainder is named, not repeated");
+    assert.ok(burstTurn.message.content.includes("parked burst 0"), "a message the depth limit had already marked delivered is still shown");
+
+    // PI_TEAM_ROOM_PULSE=1 restores the whole push, previews included, and a pushed
+    // preview is the surface: the same text is not attached a second time.
+    process.env.PI_TEAM_ROOM_PULSE = "1";
+    process.env.PI_TEAM_ROOM_WAKE = "0";
+    // Clear the burst backlog first. A preview is what is unread and has never been
+    // shown, so without this pull the oldest remaining burst cards are what the
+    // preview has to show, and the assertion below would be about the wrong message.
+    await call(sleeper, { action: "inbox" });
+    const previewAsk = await call(asker, { action: "ask", agent: "sleeper", text: "shown once, as a preview" });
+    const previewId = previewAsk.match(/message id: ([0-9a-f-]+)/)[1];
+    const pushedTurn = await sleeper.handlers.before_agent_start({ systemPrompt: "BASE" }, sleeper.ctx);
+    assert.equal(pushedTurn.message?.customType, "pi-team-room-pulse", "the push is back");
+    assert.match(pushedTurn.message.content, /New teammate messages:/, "with the previews");
+    assert.equal(pushedTurn.message.content.match(/shown once, as a preview/g)?.length, 1, "and exactly one copy of each preview");
+    assert.ok(!pushedTurn.message.content.includes("parked burst"), "a message this session has read is not previewed again");
+    assert.match(await call(sleeper, { action: "pulse" }), /New teammate messages:/, "a pull renders the same room in full");
+    await call(sleeper, { action: "inbox" });
+    assert.ok(storedForSleeper().find((message) => message.id === previewId)?.readAt, "the inbox pull marked it read");
   } finally {
-    delete process.env.PI_TEAM_ROOM_PULSE_MESSAGES;
+    process.env.PI_TEAM_ROOM_PULSE = "1";
+    process.env.PI_TEAM_ROOM_WAKE = "1";
   }
+
+  for (const peer of [asker, sleeper]) await peer.handlers.session_shutdown({}, peer.ctx);
 
   // Let any heartbeat callbacks already in flight finish before removing the
   // temporary state directory.

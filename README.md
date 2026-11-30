@@ -186,6 +186,48 @@ It exists because the room's failures are invisible in a transcript. A refused c
 
 Its tests are hermetic, which is what lets `.woodpecker/viewer.yaml` run them without any transcript in the repo: each test builds its own room in a `t.TempDir`. One of them is a contract with this extension, so a new refusal sentence in `extension.ts` has to be recognised by the viewer or the lane goes red. Transcripts and rendered output are gitignored.
 
+## The ambient pulse is a pull (off by default)
+
+Since v0.2.0 the room is **pulled, not pushed**. `PI_TEAM_ROOM_PULSE` defaults to `0`: a turn start
+appends no description of the other sessions. Set `PI_TEAM_ROOM_PULSE=1` to restore the push.
+
+The pulse used to be the room's default behaviour — every turn start re-described every peer, and
+the message previews inside it re-printed text delivery had already sent. In one pod's transcript
+that was 309 injected pulse blocks against 191 human messages (0.68 MB, ~4.5% of the transcript and
+38% of everything injected into it), and the previews seeded sends that then cost wake turns. The
+cost was continuous while the value was situational, so awareness is now something a session asks
+for: `team_room action=pulse`, `action=inbox`, `action=history`, and `/team` all return the whole
+room, and nothing arrives on its own. `PI_TEAM_ROOM_PULSE_MESSAGES` (v0.1.3) is removed: the whole
+push is now the knob rather than a section of it.
+
+What still lands at a turn start, because it is about this session rather than about the room:
+
+- **Your own checkpoint**, restated in full when it moved or when a compaction dropped the copy,
+  and not at all otherwise. This is what the push-off case used to lose.
+- **An attachment** for any teammate message that reached this session without waking it — one held
+  back by the wake gap, one past the thread depth limit, anything in a session with
+  `PI_TEAM_ROOM_WAKE=0`. The text is attached once, in full, at the next natural turn start, so
+  turning the pulse off cannot turn "do not interrupt" into "never told". Up to eight are shown as
+  cards and the rest is one named line pointing at the inbox, and `surfacedAt` on the stored message
+  is what guarantees exactly one copy — of an attachment, of a wake, or of a preview, since a pushed
+  preview skips text this session has already been shown. Retention
+  (`PI_TEAM_ROOM_MESSAGE_RETENTION_HOURS`, 24h) is the stated cap on how long one can wait. A pushed
+  pulse is the surface instead of an attachment when the push is on, so a message never arrives twice
+  in one turn.
+
+The transcript entries are named for what they are, so the room's cost is measurable rather than
+guessed: `pi-team-room-pulse` (only when the push is on), `pi-team-room-attach`,
+`pi-team-room-checkpoint`, and `pi-team-room-wake` for a delivered message.
+
+Measured on this repository, four real Pi sessions of three prompts each, all sharing one room:
+
+| Run | Config | `pi-team-room-pulse` | `pi-team-room-wake` | `pi-team-room-attach` |
+| --- | --- | --- | --- | --- |
+| push on | `PI_TEAM_ROOM_PULSE=1` | 3 (2.2 KB) | 0 | 0 |
+| default | nothing set | 0 | 0 | 0 |
+| wake off | `PI_TEAM_ROOM_WAKE=0` | 0 | 0 | 1 (the parked ask, in full, answered) |
+| directed ask | `PI_TEAM_ROOM_WAKE=1` | 0 | 1 (answered) | 0 |
+
 ## Undirected broadcast (opt-in, off by default)
 
 The room can push what everybody is up to at every peer: a session's focus (which Pi infers from the
@@ -193,16 +235,18 @@ latest user prompt), published `update`s, and the shared journal are folded into
 prompt. That ambient chatter is one of the ways parallel agents end up reacting to each other's work
 instead of their own task, so **the push is off by default**.
 
-While it is off:
+While it is off (this only matters when `PI_TEAM_ROOM_PULSE=1` has re-enabled the push, because
+`PI_TEAM_ROOM_BROADCAST` chooses what the push contains):
 
-- A turn start still shows who else is reachable (name, session id, status, project) and this
-  session's own unread messages and checkpoint, but not peers' focus, updates, or the journal.
+- A turn start shows who else is reachable (name, session id, status, project) and this session's
+  own unread messages and checkpoint, but not peers' focus, updates, or the journal.
 - `update` is refused with a short sentence instead of being written where nobody will read it.
   `ask`, `delegate`, `reply`, `checkpoint`, `remember`, and `history` keep working.
 - Pulling is unchanged: `team_room action=pulse`, `/team summary`, `inbox`, and `history` return
   the whole room, including focus, updates, and journal, because the agent asked for it.
 
-Set `PI_TEAM_ROOM_BROADCAST=1` per session to restore the old ambient push.
+Set `PI_TEAM_ROOM_BROADCAST=1` per session to let a pushed pulse carry peer focus, updates, and the
+journal. It does not re-enable the push itself — that is `PI_TEAM_ROOM_PULSE=1`.
 
 ## Auto checkpoints
 
@@ -211,6 +255,15 @@ When a session shuts down, if it was meaningfully active but never saved an expl
 ## Wake-up (optional)
 
 If a teammate sends a **direct** question or reply to an idle-but-open session, the heartbeat delivers it as trusted teammate coordination context and triggers an agent turn, so the peer can actually answer without anyone prompting that window. Delivery runs on its own inbox clock (`PI_TEAM_ROOM_INBOX_MS`, default one second), separate from the slower presence clock, so a direct message reaches an open peer in about a second plus the wake gap. Messages that queue up in one window arrive as a **single wake turn** carrying all of them, so a burst of coordination does not turn into a burst of interruptions. For a busy session, automatic delivery remains pending in the room until the current work settles, then queues a non-interrupting `followUp`. This boundary matters: if the agent explicitly pulls `inbox` before settling, the read marks the message delivered and cancels the queued wake instead of surfacing it twice. Senders can explicitly request `steer` with `delivery: "steer"` (or `/team steer` / `--steer`) when delaying could waste work; Pi delivers that after the current tool-call batch, before the next model call, but it still does not hard-abort the running task. Clear peer requests and explicitly relayed user approvals may be acted on within their stated scope; the recipient should ask when authority or intent is ambiguous. In either mode, the recipient decides whether the message is relevant and whether it needs follow-up. Broadcasts/updates never wake anyone. The exact `🐈` shutdown signal is marked delivered without triggering a turn, so it cannot start an acknowledgement loop. Set `PI_TEAM_ROOM_WAKE=0` per-session to disable. Fully closed windows stay human-gated.
+
+Only a **directed message kind** can start a turn at all: `question` (an `ask`), `delegation`, and
+`reply`. That gate is a constant in the delivery path rather than an accident of the filter, so an
+`update`, a `checkpoint`, or a `remembered` decision can never become a wake even if the room grows
+new record kinds. `PI_TEAM_ROOM_WAKE` accepts `1` or `ask` (the same directed set, named explicitly),
+and `0`/`off` for no wakes; an unrecognised value falls back to the directed set rather than silently
+switching coordination off, so a typo in a configmap cannot quiet the fleet. With wakes off, or when
+the thread budget or the wake gap holds a message back, the message is attached at the recipient's
+next natural turn — see "The ambient pulse is a pull" above.
 
 ## Network sync (experimental)
 
@@ -244,7 +297,10 @@ Network mode is currently intended for trusted home/LAN paths: the bearer secret
 - Updates are capped and deduplicated to avoid turning the team room into a tool-call transcript.
 - Text budgets are split by role. One-line surfaces (status updates, pulse lines, send confirmations) are capped and flattened: 500 characters for an update, 400 per pulse message line, 300 for a confirmation preview. Records that exist to be resumed from get their own budgets and keep their paragraph breaks: 2,000 for a checkpoint, 2,000 for a durable fact, 6,000 of message text, 3,000 per delegation field. **A record over its cap loses its middle, not its end**: the stored text becomes `head [...N chars omitted...] tail`, is marked `clipped`, and the writer's result says how much went and that it is unrecoverable - front-clipping used to delete the resume instruction at the end while reporting plain success. A pulse or confirmation line is a preview that says how long the full message was; `inbox` and wakes always carry the whole brief. - Shared state additionally holds at most 100,000 characters of stored message text, dropping the oldest messages first, and the whole file is capped at 150,000 serialized characters (see the retention knobs below) so a Pi's per-turn cost stays bounded however the room is configured.
 - The static room protocol is kept in the system prompt, while the current pulse is appended as hidden turn context. Keeping volatile peer status, membership, checkpoints, and messages out of the system prompt preserves the provider's reusable prompt prefix; it also avoids a visible transcript card. Appended context stays in the transcript for the rest of the session, so it is delivered **only when there is something new**: a turn whose pulse is byte-identical to the one already in context adds nothing, and a checkpoint that has not moved since it was last shown becomes a one-line pointer instead of a re-send. A new checkpoint, or any compaction (which ate the earlier copy), restates both in full. What the appended pulse contains is governed by `PI_TEAM_ROOM_BROADCAST`: undirected broadcast (peer focus, updates, journal) is off unless a session opts in, while an explicit `pulse`/`inbox`/`history` call always reads the whole room.
-- The message previews inside the **pushed** pulse are a separate knob, `PI_TEAM_ROOM_PULSE_MESSAGES` (default on). A direct message already arrives in full through delivery, so a preview is the same text a second time in the transcript and re-read by every compaction; one session measured 338 pulse blocks as 1.44 MB of a 31.8 MB transcript. Set it to `0` and the push keeps the peer list with `owns:` and `working`/`idle` status plus a one-line unread count pointing at the inbox — a message can never be reachable *only* as a preview. `action=pulse` and `action=inbox` are pulls and always show the messages.
+- The room is pulled, not pushed: with `PI_TEAM_ROOM_PULSE` unset a turn start appends nothing about
+  other sessions, which is where 309 pulse blocks in a single pod transcript went. Only a checkpoint
+  that moved, a compaction, or a message that arrived without a wake earns an entry, and each is
+  stamped so it cannot be paid for twice.
 - Senders get a current-but-advisory peer status/focus snapshot when asking; auto delivery is resolved again by the recipient at delivery time because status can change between the two.
 - Each session gets a durable session id, allowing messages to target a specific peer even when display names repeat.
 - The extension reads and writes the state atomically enough for local peer processes using a lock file and rename-based writes.
@@ -273,9 +329,9 @@ Network mode is currently intended for trusted home/LAN paths: the bearer secret
 | `PI_TEAM_ROOM_MAX_MESSAGE_CHARS` | `100000` | Stored direct-message text budget |
 | `PI_TEAM_ROOM_MAX_JOURNAL` / `PI_TEAM_ROOM_MAX_JOURNAL_CHARS` | `200` / `60000` | Journal record and text budgets |
 | `PI_TEAM_ROOM_MAX_SESSIONS` / `PI_TEAM_ROOM_MAX_MESSAGES` / `PI_TEAM_ROOM_MAX_UPDATES` | `100` / `5000` / `60` | Record-count ceilings |
-| `PI_TEAM_ROOM_BROADCAST` | `0` | Push undirected broadcast (peer focus, updates, journal) into each turn's prompt; `1` enables it. Directed messages and explicit pulls are unaffected |
-| `PI_TEAM_ROOM_PULSE_MESSAGES` | `1` | Preview unread messages in the pulse the room *pushes* at turn start (`0` keeps the peer list plus an unread count and points at the inbox; explicit pulls are unaffected) |
-| `PI_TEAM_ROOM_WAKE` | `1` | Allow automatic direct-message delivery and wake/queue behavior (`0` disables) |
+| `PI_TEAM_ROOM_PULSE` | `0` | Push the team pulse at every turn start. `0` (default) makes the room pull-only: `action=pulse`, `action=inbox`, `action=history`, `/team`. `1` restores the push, previews included. Supersedes `PI_TEAM_ROOM_PULSE_MESSAGES` |
+| `PI_TEAM_ROOM_BROADCAST` | `0` | What a *pushed* pulse carries: peer focus, updates, journal (`1` enables them). Directed messages and explicit pulls are unaffected |
+| `PI_TEAM_ROOM_WAKE` | `1` | Wakes a peer for directed traffic: `1` or `ask` (question, delegation, reply), `0`/`off` for none. Any other value reads as the directed default, never as off. Nothing else can start a turn |
 | `PI_TEAM_ROOM_INBOX_MS` | `1000` | Direct-message poll period (independent of the presence clock) |
 | `PI_TEAM_ROOM_THREAD_SOFT_DEPTH` | `3` | Reply depth at which a thread may no longer interrupt a peer (`steer` is downgraded to `followUp`) |
 | `PI_TEAM_ROOM_THREAD_HARD_DEPTH` | `5` | Reply depth at which a thread stops waking the recipient entirely; the message is still stored and still shown in the inbox |

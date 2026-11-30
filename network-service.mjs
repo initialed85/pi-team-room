@@ -143,6 +143,7 @@ function mergeRecords(left, right) {
   const merged = { ...(rightTime > leftTime ? left : right), ...(rightTime > leftTime ? right : left) };
   if (left.readAt || right.readAt) merged.readAt = later(left.readAt, right.readAt);
   if (left.deliveredAt || right.deliveredAt) merged.deliveredAt = later(left.deliveredAt, right.deliveredAt);
+  if (left.surfacedAt || right.surfacedAt) merged.surfacedAt = later(left.surfacedAt, right.surfacedAt);
   return merged;
 }
 
