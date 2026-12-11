@@ -365,7 +365,12 @@ var roomVocabulary = []roomPhrase{
 	{"Reply requires a message id and text", "rejected", "reply called without an id or text", false},
 	{"Update cannot be empty", "rejected", "update called with no text", false},
 	{"Checkpoint cannot be empty", "rejected", "checkpoint called with no text", false},
-	{"A fact or decision is required.", "rejected", "remember called with no fact", false},
+	// No trailing period: the room says this twice, once as a tool result ("...required.")
+	// and once as a thrown Error ("...required"), and matching is a prefix test. The period
+	// here would only ever match one of the two, and the unclassified one is the thrown
+	// form, which TestVocabularyCoversTheRoomsOwnSentences reads straight out of
+	// extension.ts. Keep vocabulary prefixes punctuation-free.
+	{"A fact or decision is required", "rejected", "remember called with no fact", false},
 	{"Team room session is not ready", "rejected", "the sender had no room session yet", false},
 	{"Team room is busy", "rejected", "the room's shared state stayed locked", false},
 }
