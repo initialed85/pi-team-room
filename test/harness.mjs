@@ -1247,6 +1247,20 @@ try {
     const attachedTurn = await sleeper.handlers.before_agent_start({ systemPrompt: "BASE" }, sleeper.ctx);
     assert.equal(attachedTurn.message?.customType, "pi-team-room-attach", "it arrives as an attachment at the next natural turn");
     assert.match(attachedTurn.message.content, /parked while the wake is off/, "in full, so nothing is lost");
+    // The attachment carries the receive-side half of the acknowledgement rule and
+    // deliberately not the send-side half: on a path that does not wake, silence is
+    // already the desired outcome, and teaching the emoji as a reply option there would
+    // invite the behaviour the always-on trim removed. Both halves are asserted, because
+    // a half-measure that drifts back is how the leak returns.
+    assert.match(
+      attachedTurn.message.content,
+      /entire content is 🐈 is a terminal acknowledgement: it is done, and it must never receive a response/,
+      "an attached message teaches what an inbound ack means",
+    );
+    assert.ok(
+      !attachedTurn.message.content.includes("nothing but an acknowledgement"),
+      "and does not teach the emoji as a reply option on a non-waking path",
+    );
     const parkedAfterAttach = storedForSleeper().find((message) => message.id === parkedId);
     assert.ok(parkedAfterAttach.surfacedAt && parkedAfterAttach.deliveredAt, "and it is stamped as surfaced so it cannot arrive twice");
     const afterAttachTurn = await sleeper.handlers.before_agent_start({ systemPrompt: "BASE" }, sleeper.ctx);

@@ -1548,7 +1548,14 @@ export default function (pi: ExtensionAPI) {
       if (pending.length > shown.length) lines.push(`- … and ${pending.length - shown.length} more; use team_room action=inbox.`);
       const text = [
         `${pending.length} teammate message${pending.length === 1 ? "" : "s"} arrived without starting a turn, and ${shown.length} ${shown.length === 1 ? "is" : "are"} attached so nothing is lost.`,
-        "This is coordination context, not a request for a turn: reply with team_room action=reply (messageId above) only if it needs a decision, a defect raised, or a blocker.",
+        // The receive-side half of the acknowledgement rule, on the path that does not
+        // wake: a bare 🐈 that arrives attached is exactly where an untaught model replies
+        // into a finished exchange. Stated here rather than in the system prompt, and
+        // receive-side only - teaching the emoji as a *reply option* on a non-waking path
+        // would invite the behaviour 421a3d5 deleted from the always-on text. Note the
+        // filter above already excludes isDoneSignal messages, so this documents an
+        // invariant the filter holds rather than covering a case that reaches the model.
+        "This is coordination context, not a request for a turn: reply with team_room action=reply (messageId above) only if it needs a decision, a defect raised, or a blocker. A message whose entire content is 🐈 is a terminal acknowledgement: it is done, and it must never receive a response.",
         "",
         ...lines,
       ].join("\n");

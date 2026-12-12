@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+## [0.3.2] — 2026-12-11
+
+- **`AGENTS.md`: the rule the trim applies, written down.** The system prompt is a cached prefix in
+  front of every turn of every session, so it holds only stable facts — what exists and what it is for.
+  Procedure belongs with the event that needs it; state belongs in appended messages; how to call a tool
+  belongs in its description. A conditional instruction stated unconditionally is the shape of both
+  failures we know about: this repository's ack etiquette in the protocol (0.3.1) and pi-ed's rendered
+  plan block, which billed 0 cached tokens on every todo change. The file also names the guard that
+  already enforces half of it — `test/harness.mjs` asserts dynamic teammate content "cannot pollute the
+  system prompt" and that the prompt does not move across peer status, checkpoint movement, tree rewind
+  or compaction — so the next author meets the test before breaking the rule.
+- **The attachment header carries the receive-side half of the acknowledgement rule.** A message whose
+  entire content is 🐈 is a terminal acknowledgement: it is done, and it must never receive a response.
+  Receive-side only, on purpose: an attachment is a path that does not wake, where silence is already
+  the outcome, and teaching the emoji as a *reply option* there would invite the behaviour 0.3.1 deleted
+  from the always-on text. Worth knowing that this documents an invariant rather than covering a live
+  case — `attachUndeliveredMessages` already filters `!isDoneSignal(message.text)`, so a bare 🐈 never
+  reaches that path today; the sentence is what stops a future refactor from removing the filter
+  silently. `test/harness.mjs` asserts both directions: the rule is present, and "nothing but an
+  acknowledgement" is absent.
+
 ## [0.3.1] — 2026-12-11
 
 - **Reply etiquette moved out of the always-on prompt and onto the message that needs it.** Ed reported the
