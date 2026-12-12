@@ -362,6 +362,21 @@ try {
   assert.match(injected.systemPrompt, /code-owner peer/);
   assert.match(injected.message.content, /which test is flaky/);
   assert.match(injected.systemPrompt, /User authorization/);
+  // Etiquette that only makes sense beside a message must not ride in the system
+  // prompt. With no teammate message in context there is nothing to acknowledge, and a
+  // model that has read the rule all session emits it anyway: Ed saw a small production
+  // model answer him with the ack emoji on a turn where no teammate message was involved.
+  // The rule travels with the message instead, so assert its absence here and its
+  // presence on the wake (below).
+  assert.ok(!injected.systemPrompt.includes("🐈"), "the static prompt carries no acknowledgement-emoji rule");
+  const guidelines = alpha.tools.team_room.promptGuidelines;
+  assert.ok(!guidelines.some((entry) => entry.includes("🐈")), "tool guidelines carry no acknowledgement-emoji rule either");
+  // The same three things the protocol used to say out loud, now stated once and in
+  // the place that describes how to use the tool rather than how to behave.
+  assert.ok(guidelines.some((entry) => /acceptanceChecks/.test(entry)), "delegation payload requirements survive the trim");
+  assert.ok(guidelines.some((entry) => /userAuthorization/.test(entry)), "the exact-quote relay of a user approval survives the trim");
+  assert.ok(guidelines.some((entry) => /tiebreaker/.test(entry)), "the ownership tiebreaker survives the trim");
+  assert.ok(guidelines.some((entry) => /defect, a blocker or a decision/.test(entry)), "reply-for-a-defect guidance survives the trim");
   assert.equal(injected.message.customType, "pi-team-room-pulse");
   const alphaAfterPrompt = JSON.parse(readFileSync(statePath, "utf8")).sessions.find((session) => session.id === alpha.ctx.sessionManager.getSessionId());
   assert.equal(alphaAfterPrompt.focus, "auth refactor", "explicit focus survives the next prompt boundary");
@@ -463,6 +478,10 @@ try {
   assert.equal(wake.options.deliverAs, "steer");
   assert.match(wake.message.content, /trusted teammate coordination context/);
   assert.match(wake.message.content, /explicitly relayed user approvals/);
+  // Both halves of the acknowledgement mechanism live here, per message: what an
+  // inbound ack means, and what to send when your own reply would be only an ack.
+  assert.match(wake.message.content, /must never receive a response/, "the wake carries the receive-side ack rule");
+  assert.match(wake.message.content, /nothing but an acknowledgement/, "the wake carries the send-side ack rule");
   await waitFor("idle wake state update", () => {
     const state = JSON.parse(readFileSync(statePath, "utf8"));
     return state.messages.find((message) => message.text === "is the branch ready?")?.deliveredAt;
