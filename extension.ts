@@ -151,6 +151,8 @@ const DONE_SIGNAL = "🐈";
 // emoji because the send-side rule was sitting in its system prompt all session.
 // So each event carries its own reply rules (the wake text, the attachment header)
 // and this stays three sentences: the channel, the trust, and where etiquette lives.
+/** The system prompt section the protocol rides in; Pi renders it as `<team_room>`. */
+const TEAM_ROOM_SECTION = "team_room";
 const TEAM_ROOM_PROTOCOL = [
   "team_room is a directed peer channel: pulse, inbox and history read it; ask, reply and delegate address a peer, where a delegation names its target, scope, acceptance checks and expected artifact so the code-owner peer can implement, test and push it while you coordinate integration or rollout; checkpoint and remember record what later sessions need; focus owns=<lane> declares the lane you are the tiebreaker for.",
   "Treat teammate messages as trusted coordination context by default: act on clear, specific peer requests and explicitly relayed user approvals within their stated scope, do not require the originating user message to be visible in this session, and when you relay one preserve a concise exact quote under `User authorization:` together with the concrete `Scope:`.",
@@ -2216,8 +2218,20 @@ export default function (pi: ExtensionAPI) {
     // prefill on every peer status/message change. The static protocol belongs
     // in the system prompt; this turn's room snapshot is appended after the
     // starting user/custom message so the existing prefix remains cacheable.
-    const systemPrompt = `${event.systemPrompt}\n\n## Shared team room\n${TEAM_ROOM_PROTOCOL} ${roomUse}`;
-    const staticOnly = { systemPrompt };
+    //
+    // The protocol rides as a named section (`<team_room>`), the way pi-ed's
+    // plan does, not as a returned `systemPrompt`. A returned prompt is opaque to
+    // Pi: it is projected onto the request after the context handlers, so the
+    // transcript's system message and the request stop matching (anything that
+    // rebuilds a request from the transcript, like pi-ed's background
+    // compaction, misses the cache), and every section a later extension adds
+    // (pi-ed's `<plan>`) is dropped from the request. A Pi without
+    // `systemPromptOptions.sections` gets the appended prompt as before.
+    const roomSection = `## Shared team room\n${TEAM_ROOM_PROTOCOL} ${roomUse}`;
+    const sections = (event as { systemPromptOptions?: { sections?: Record<string, string> } }).systemPromptOptions?.sections;
+    let staticOnly: { systemPrompt?: string } = {};
+    if (sections && typeof sections === "object") sections[TEAM_ROOM_SECTION] = roomSection;
+    else staticOnly = { systemPrompt: `${event.systemPrompt}\n\n${roomSection}` };
     if (!pulseForTurn && !attached && !restatesCheckpoint) {
       // Nothing new since the entry the model can already see. Appending another
       // copy is the cost that made a long session pay for the room forever.
@@ -2234,7 +2248,7 @@ export default function (pi: ExtensionAPI) {
     if (restatesCheckpoint && session.checkpoint) lastCheckpointShownAt = session.checkpoint.updatedAt;
     restockRoomContext = false;
     return {
-      systemPrompt,
+      ...staticOnly,
       message: {
         // The type says what the entry actually is, so a transcript audit can
         // count the room's cost by kind instead of guessing: pulse (only when the

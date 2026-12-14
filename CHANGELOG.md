@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+- **The protocol is a system prompt section (`<team_room>`), not a returned `systemPrompt`.** A returned
+  prompt is opaque to Pi: it is projected onto the request after the context handlers, from freshly
+  ordered sections, so the transcript's system message and the request disagreed (pi-ed's background
+  compaction rebuilt the request from the transcript and missed the cache on every swap), and any section
+  an extension loaded later adds was dropped from the request (pi-ed's `<plan>` never reached the model).
+  Now the protocol sits in `systemPromptOptions.sections.team_room`, like pi-ed's plan, and Pi diffs and
+  patches it like any other section. A Pi without `systemPromptOptions.sections` (before 1.5) gets the
+  appended prompt as before. The per-turn pulse/attach/checkpoint message is unchanged. `test/harness.mjs`
+  checks it through Pi's own runner: nothing forced, `<plan>` present, the request's prompt equal to the
+  transcript's and unchanged across turns. Existing sessions pay one cache miss on the first turn after
+  the update (the request's prompt layout changes once) and record one system message patching in the
+  `team_room` section.
+
 ## [0.3.2] — 2026-12-11
 
 - **`AGENTS.md`: the rule the trim applies, written down.** The system prompt is a cached prefix in

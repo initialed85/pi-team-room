@@ -369,6 +369,37 @@ try {
   // The rule travels with the message instead, so assert its absence here and its
   // presence on the wake (below).
   assert.ok(!injected.systemPrompt.includes("🐈"), "the static prompt carries no acknowledgement-emoji rule");
+
+  // Through Pi's own runner, with a later extension adding a section the way
+  // pi-ed's plan does: the protocol rides as the `team_room` section, so nothing
+  // forces the prompt, the later section reaches the request, and the request's
+  // prompt is the one the transcript records. A returned `systemPrompt` used to
+  // force an opaque prompt here, which dropped `<plan>` and left the transcript
+  // and the request disagreeing (a cache miss for anything rebuilt from it).
+  {
+    const { ExtensionRunner } = await import(pathToFileURL(join(bundledModules, "@earendil-works", "pi-coding-agent", "dist", "index.js")).href);
+    const prompts = await import(pathToFileURL(join(bundledModules, "@earendil-works", "pi-coding-agent", "dist", "core", "system-prompt.js")).href);
+    const planLike = new Map([["before_agent_start", [(event) => { event.systemPromptOptions.sections.plan = "# Plan\nstatic pointer"; }]]]);
+    const runner = new ExtensionRunner([
+      { path: "pi-team-room", handlers: new Map([["before_agent_start", [alpha.handlers.before_agent_start]]]) },
+      { path: "pi-ed", handlers: planLike },
+    ], {}, alpha.ctx.cwd, {}, {});
+    runner.createContext = () => alpha.ctx;
+    const errors = [];
+    runner.emitError = (error) => errors.push(error);
+    const started = await runner.emitBeforeAgentStart({ messageType: "user", prompt: "hi" }, { cwd: alpha.ctx.cwd, selectedTools: [], toolSnippets: {} });
+    assert.deepEqual(errors, [], "the turn start raises nothing");
+    const options = started.systemPromptOptions;
+    assert.equal(options.forceSystemPrompt, undefined, "the room does not force an opaque prompt");
+    const sent = prompts.buildSystemPrompt(options);
+    assert.match(sent, /<team_room>\n## Shared team room\n/, "the protocol is its own section");
+    assert.match(sent, /trusted coordination context/);
+    assert.match(sent, /<plan>\n# Plan/, "a section a later extension adds still reaches the request");
+    assert.ok(!sent.includes("Team pulse"), "the section is the static protocol only");
+    assert.equal(Object.values(prompts.buildSystemPromptSections(options)).join("\n\n"), sent, "the request's prompt is the transcript's");
+    const again = await runner.emitBeforeAgentStart({ messageType: "user", prompt: "again" }, { cwd: alpha.ctx.cwd, selectedTools: [], toolSnippets: {} });
+    assert.equal(prompts.buildSystemPrompt(again.systemPromptOptions), sent, "the section does not move between turns");
+  }
   const guidelines = alpha.tools.team_room.promptGuidelines;
   assert.ok(!guidelines.some((entry) => entry.includes("🐈")), "tool guidelines carry no acknowledgement-emoji rule either");
   // The same three things the protocol used to say out loud, now stated once and in
