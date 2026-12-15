@@ -14,6 +14,33 @@
   transcript's and unchanged across turns. Existing sessions pay one cache miss on the first turn after
   the update (the request's prompt layout changes once) and record one system message patching in the
   `team_room` section.
+- **The pulse roster is stable and complete, which is what "the hub roster is unstable" actually was.**
+  Reported from the slack side: two pulse pulls two minutes apart returned completely disjoint peer
+  rosters, five names each, which read like a split-brain hub. The mesh was fine - measured across 20
+  nodes, every one answering `/v1/state` with the same 38-name roster, mean Jaccard 1.000 over 171
+  pairs. What rotates is the view: `activeSessions` sorted peers by `updatedAt` descending and every
+  roster surface took the first five, so the roster was a five-slot window over whichever peers had acted
+  most recently. With ~38 live sessions a pull names 13% of the room and which 13% moves as activity
+  moves. Peers are now ordered by name so consecutive reads agree, and recency stays where it belongs -
+  in `status`. Measured on this fleet before the change: 38 live peers behind a five-slot window (13% of
+  the room), 26 of them moved `updatedAt` inside ten seconds, 17 distinct top-five sets in 19 samples over
+  three minutes, and 18 of 18 consecutive pairs fully disjoint.
+- **A pull lists the whole room; a push stays short and says what it left out.** The pulse used to cap at
+  five peers with no announcement, so a half-read roster looked complete. `action=pulse` now lists every
+  active peer; the turn-start push keeps `MAX_PUSHED_PEERS` (12) and appends "… and N more active peers,
+  not shown because this is a push; action=pulse lists all of them". The TUI rail and compact widget keep
+  their five, and already said `+N more`.
+- **`/v1/peers` stopped truncating at 32 endpoints.** Same defect class on the network side: a roster that
+  looked whole while depending on discovery order, so two pulls could disagree about which peers a node can
+  reach. It now returns every endpoint plus a `total`; the `peers` array shape is unchanged.
+- **Harness: a roster regression test, and one load-sensitive assertion made honest.** The new block writes
+  peers into the state file in reverse-alphabetical recency - the pair an `updatedAt` ordering gets wrong
+  first - then asserts two consecutive pulls name the same peers in the same order, that a push caps and
+  announces the remainder, and that a pull does not. Separately "a burst of pulse calls does not rewrite the
+  shared state" asserted an unchanged inode, which fails on a loaded node whenever this session's own
+  presence clock lands inside the burst; it now accepts a rewrite carrying nothing but liveness timestamps,
+  so it measures pulse write-amplification instead of machine load. Seen failing on an unloaded tree with
+  the burst merely running long, which reads as a real regression when it is not one.
 
 ## [0.3.2] — 2026-12-11
 

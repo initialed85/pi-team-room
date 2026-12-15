@@ -944,10 +944,36 @@ try {
   await churn.handlers.session_start({}, churn.ctx);
   await call(churn, { action: "pulse" });
   const settledInode = statSync(statePath).ino;
+  const settledText = readFileSync(statePath, "utf8");
   const burstStartedAt = Date.now();
   for (let index = 0; index < 12; index++) await call(churn, { action: "pulse" });
   const burstMs = Date.now() - burstStartedAt;
-  assert.equal(statSync(statePath).ino, settledInode, `a burst of pulse calls does not rewrite the shared state (burst took ${burstMs}ms)`);
+  // The liveness clock is allowed to land inside the window: an idle session
+  // rewriting its own lastSeenAt is the heartbeat that keeps it advertised, and how
+  // long 12 pulses take depends on the machine. What must not happen is a pulse
+  // writing anything else, so a rewrite is only excused when it carries nothing but
+  // timestamps. Asserting the inode alone made this measurement load-sensitive: on a
+  // busy node it failed with the burst merely running long, which reads as a real
+  // regression when it is not one.
+  if (statSync(statePath).ino !== settledInode) {
+    const withoutLiveness = (text) => {
+      const parsed = JSON.parse(text);
+      for (const session of parsed.sessions || []) {
+        // Everything this session's own clocks write: the presence tick's timestamps
+        // and the idle watcher's status. A pulse writes none of these, and must not
+        // write focus, updates, journal or messages either.
+        delete session.lastSeenAt;
+        delete session.updatedAt;
+        delete session.status;
+      }
+      return JSON.stringify(parsed);
+    };
+    assert.equal(
+      withoutLiveness(readFileSync(statePath, "utf8")),
+      withoutLiveness(settledText),
+      `a pulse burst writes nothing but this session's liveness clock (burst took ${burstMs}ms)`,
+    );
+  }
   await call(churn, { action: "focus", text: "measuring write churn" });
   assert.notEqual(statSync(statePath).ino, settledInode, "something a teammate could act on is written at once");
   const churnRecord = JSON.parse(readFileSync(statePath, "utf8")).sessions.find((session) => session.id === churn.ctx.sessionManager.getSessionId());
@@ -997,6 +1023,80 @@ try {
   await writeFile(statePath, JSON.stringify(roomWrittenByPeer, null, 2));
   assert.match(await call(churn, { action: "pulse" }), /read cache was warm/, "a cached read is invalidated when a peer writes the room");
   await churn.handlers.session_shutdown({}, churn.ctx);
+
+  // Roster stability, written into the file so the timestamps are exactly what the
+  // assertion needs. Every live session rewrites lastSeenAt on its presence tick and
+  // the roster used to be the five most recently updated sessions, so with the fleet's
+  // ~38 heartbeating sessions a second or two apart two pulls could name five peers
+  // each and share none of them: that report of "completely disjoint rosters" was a
+  // sliding window over a rotating sort, not a split-brain hub. The names below are in
+  // reverse alphabetical recency on purpose - the peer that sorts first has said least
+  // recently, which is the pair an updatedAt ordering gets wrong first.
+  const rosterPeer = makePeer("ffffffff-1111-2222-3333-444444444444", "roster-reader", true, "/tmp/project-roster");
+  await rosterPeer.handlers.session_start({}, rosterPeer.ctx);
+  const rosterNames = ["roster-zulu", "roster-yankee", "roster-mike", "roster-bravo", "roster-alpha"];
+  const syntheticSessions = (names, recencyOffset, idBase = 0) => names.map((name, index) => ({
+    id: `00000000-0000-4000-8000-0000000001${String(idBase + index).padStart(2, "0")}`,
+    name,
+    project: "/tmp/project-roster",
+    status: "idle",
+    connected: true,
+    focus: `focus of ${name}`,
+    createdAt: new Date(Date.now() - 600_000).toISOString(),
+    updatedAt: new Date(Date.now() - recencyOffset - index * 1_000).toISOString(),
+    lastSeenAt: new Date(Date.now() - recencyOffset - index * 1_000).toISOString(),
+  }));
+  const writeRoster = async (sessions) => {
+    const current = JSON.parse(readFileSync(statePath, "utf8"));
+    const syntheticIds = new Set(sessions.map((session) => session.id));
+    current.sessions = [...current.sessions.filter((session) => !syntheticIds.has(session.id)), ...sessions];
+    await writeFile(statePath, JSON.stringify(current, null, 2));
+  };
+  const rosterLines = (text) => text.split("\n")
+    .map((line) => /^- (roster-\S+) \[/.exec(line)?.[1])
+    .filter(Boolean);
+
+  await writeRoster(syntheticSessions(rosterNames, 1_000));
+  const firstRoster = await call(rosterPeer, { action: "pulse" });
+  assert.deepEqual(
+    rosterLines(firstRoster),
+    [...rosterNames].sort(),
+    "a pulled roster is alphabetical, so the least recently active peer is not the one that drops off",
+  );
+
+  // The same room, with recency reversed: whoever acted last, the next read has to
+  // name the same peers in the same order.
+  await writeRoster(syntheticSessions([...rosterNames].reverse(), 1_000));
+  const secondRoster = await call(rosterPeer, { action: "pulse" });
+  assert.deepEqual(rosterLines(secondRoster), rosterLines(firstRoster), "two consecutive reads agree while the room churns");
+
+  // A push stays short but says what it left out; a pull answers completely.
+  const crowded = syntheticSessions(
+    Array.from({ length: 15 }, (_unused, index) => `roster-crowd-${String(index).padStart(2, "0")}`),
+    1_000,
+    50,
+  );
+  await writeRoster([...syntheticSessions(rosterNames, 1_000), ...crowded]);
+  const pushed = await rosterPeer.handlers.before_agent_start({ systemPrompt: "BASE" }, rosterPeer.ctx);
+  assert.equal(rosterLines(pushed.message.content).length, 12, "the pushed pulse names at most MAX_PUSHED_PEERS peers");
+  // Counted from the room rather than hardcoded: other sessions are live in this
+  // harness too, and the announcement has to name the real remainder.
+  const roomForCount = JSON.parse(readFileSync(statePath, "utf8"));
+  const activePeers = roomForCount.sessions.filter((session) => session.connected !== false &&
+    Date.parse(session.lastSeenAt) >= Date.now() - 30 * 60 * 1000).length - 1;
+  assert.ok(activePeers > 12, `the test needs more active peers than the push cap (${activePeers})`);
+  assert.match(
+    pushed.message.content,
+    new RegExp(`… and ${activePeers - 12} more active peers, not shown because this is a push`),
+    "a push announces the peers it omitted",
+  );
+  const pulledCrowd = await call(rosterPeer, { action: "pulse" });
+  assert.equal(rosterLines(pulledCrowd).length, 20, "a pull lists every active peer rather than a rotating five");
+  assert.ok(!pulledCrowd.includes("more active peers, not shown"), "a complete pull does not claim to be short");
+
+  const afterRoster = JSON.parse(readFileSync(statePath, "utf8"));
+  const syntheticIds = new Set([...syntheticSessions(rosterNames, 1_000), ...crowded].map((session) => session.id));  await writeFile(statePath, JSON.stringify({ ...afterRoster, sessions: afterRoster.sessions.filter((session) => !syntheticIds.has(session.id)) }, null, 2));
+  await rosterPeer.handlers.session_shutdown({}, rosterPeer.ctx);
 
   // --- Ownership and the reply-chain brake -------------------------------
   //

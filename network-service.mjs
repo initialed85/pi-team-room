@@ -273,7 +273,7 @@ server = createServer(async (request, response) => {
     if (request.url === "/v1/peers" && request.method === "GET") {
       // Behind the shared secret on purpose: peer endpoints are LAN details, and
       // /healthz answers without one.
-      sendJson(response, 200, { peers: peerSummary() });
+      sendJson(response, 200, peerSummary());
       return;
     }
     if (request.url === "/v1/state" && request.method === "GET") {
@@ -396,7 +396,12 @@ function recordPeerOutcome(endpoint, result) {
 
 function peerSummary() {
   const endpoints = new Set([...peerEndpoints(), ...peerHealth.keys()]);
-  return [...endpoints].slice(0, 32).map((endpoint) => {
+  // No cap. This used to return the first 32 endpoints, which on a fleet with more
+  // static peers than that meant a roster that looked complete and was not - and
+  // which 32 depended on discovery order, so two pulls could disagree. An operator
+  // asking which peers a node can reach wants all of them, plus the count.
+  const all = [...endpoints];
+  return { total: all.length, peers: all.map((endpoint) => {
     const health = peerHealth.get(endpoint);
     return {
       endpoint,
@@ -405,7 +410,7 @@ function peerSummary() {
       ...(health?.lastFailureAt ? { lastFailureAt: health.lastFailureAt, lastError: health.lastError } : {}),
       ...(health?.nextAttemptAt ? { nextRetryAt: new Date(health.nextAttemptAt).toISOString() } : {}),
     };
-  });
+  }) };
 }
 
 async function checkLease() {

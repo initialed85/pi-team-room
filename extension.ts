@@ -29,6 +29,11 @@ const MAX_TARGET_LENGTH = 240;
 const MAX_PULSE_MESSAGE_LENGTH = 400;
 const MAX_CONFIRMATION_LENGTH = 300;
 const MAX_PULSE_ITEMS = 8;
+// A pushed pulse stays short because it lands in front of the model every turn;
+// a pulled one is somebody asking who is in the room, so it answers completely.
+// Both announce what they left out: a roster that looks whole but is not is how a
+// half-read room turns into a wrong conclusion about who is reachable.
+const MAX_PUSHED_PEERS = 12;
 const MAX_HISTORY_ITEMS = 20;
 // Record caps and retention windows live in state-rules.mjs so the Pi side and
 // the network service prune to exactly the same shape. Size is not a detail
@@ -679,10 +684,22 @@ function recentUserPrompt(ctx: ContextLike): string | undefined {
 
 function activeSessions(state: TeamRoomState, current: WorkSession): WorkSession[] {
   const cutoff = Date.now() - STALE_AFTER_MS;
+  // Ordered by name, and deliberately NOT by recency. Every live session rewrites
+  // lastSeenAt on its presence tick and updatedAt whenever it acts - measured on this
+  // fleet, 26 of 38 live sessions moved updatedAt inside ten seconds, and 17 distinct
+  // top-five sets appeared in 19 samples over three minutes, every consecutive pair
+  // disjoint. A five-slot window sorted that way is a rotating view of the room: which
+  // peers a pull names depends on who acted last, so two reads can share none of them
+  // (reported to the fleet as hub roster instability). Recency is still tracked and
+  // still rendered as status; it must not decide roster membership. Name ordering makes
+  // consecutive reads agree, which is what makes a roster worth reading twice.
   return state.sessions
     .filter((session) => session.id === current.id ||
       (session.connected !== false && Date.parse(session.lastSeenAt) >= cutoff))
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    .sort((a, b) => {
+      const byName = a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0;
+      return byName !== 0 ? byName : (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    });
 }
 
 function relevantUpdates(state: TeamRoomState, current: WorkSession): TeamUpdate[] {
@@ -745,7 +762,7 @@ function delegationDeliveryText(message: TeamMessage): string {
 // wants the whole room, including the undirected broadcast. The pulse injected at
 // a turn start is a push, and while broadcasts are off it must carry only what
 // this session can act on: who is reachable and its own unread messages.
-function renderPulse(state: TeamRoomState, current: WorkSession, options: { includeBroadcasts?: boolean; skipSurfaced?: boolean } = {}): string {
+function renderPulse(state: TeamRoomState, current: WorkSession, options: { includeBroadcasts?: boolean; skipSurfaced?: boolean; push?: boolean } = {}): string {
   const includeBroadcasts = options.includeBroadcasts !== false;
   const sessions = activeSessions(state, current);
   const updates = relevantUpdates(state, current);
@@ -758,10 +775,14 @@ function renderPulse(state: TeamRoomState, current: WorkSession, options: { incl
   if (peers.length === 0) {
     lines.push("- No other active sessions on this machine.");
   } else {
-    for (const peer of peers.slice(0, 5)) {
+    const visible = options.push ? peers.slice(0, MAX_PUSHED_PEERS) : peers;
+    for (const peer of visible) {
       const focus = peer.focus || peer.checkpoint?.text || "no focus recorded";
       const headline = includeBroadcasts ? `: ${truncate(focus, 150)}` : "";
       lines.push(`- ${peer.name} [${shortId(peer.id, labels)}] (${peer.status}, ${projectLabel(peer.project)}, owns: ${ownershipLabel(peer)})${headline}`);
+    }
+    if (peers.length > visible.length) {
+      lines.push(`- … and ${peers.length - visible.length} more active peers, not shown because this is a push; action=pulse lists all of them.`);
     }
     lines.push("- The `owns:` lane is each peer's tiebreaker: inside it, their call is the one that ships.");
   }
@@ -2188,7 +2209,7 @@ export default function (pi: ExtensionAPI) {
     const session = await ensureSession(ctx, "working", { paths, pulseAt });
     let pulseForTurn: string | undefined;
     if (pushPulse) {
-      const pulse = renderPulse(await readState(), session, { includeBroadcasts: broadcasts, skipSurfaced: true });
+      const pulse = renderPulse(await readState(), session, { includeBroadcasts: broadcasts, skipSurfaced: true, push: true });
       if (pulse !== lastPulse) {
         pulseForTurn = pulse;
         lastPulse = pulse;
