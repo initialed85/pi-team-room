@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+- **Unknown `team_room` parameters are rejected with the valid ones named, and the ask/reply/delegate errors
+  name their actual schema fields.** A DeepSeek session repeatedly sent `textChat` / `text_chat` and
+  `deliveryMode` while its own reasoning said the schema wanted `text` and `delivery`; the handler silently
+  ignored the extras, and all it got back was "Ask requires an agent name and question" - which names
+  neither parameter and suggests a `question` field. That model then replayed near-identical failing calls
+  until the loop guard terminated it. `execute` now rejects unrecognised keys with the full valid list and
+  an ask example, `text`'s description maps each action (ask -> the question, delegate -> the task) and says
+  there is no `question`/`message`/`textChat` field, and missing-field errors name `agent`/`text`/
+  `messageId`/`delivery` directly. The loop guard was correct: the two calls it blocked were byte-identical
+  replays.
 - **The protocol is a system prompt section (`<team_room>`), not a returned `systemPrompt`.** A returned
   prompt is opaque to Pi: it is projected onto the request after the context handlers, from freshly
   ordered sections, so the transcript's system message and the request disagreed (pi-ed's background

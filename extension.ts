@@ -171,10 +171,10 @@ function isDoneSignal(text: string): boolean {
 const TeamRoomParams = Type.Object({
   action: stringEnum(
     ["pulse", "focus", "update", "ask", "delegate", "reply", "inbox", "checkpoint", "remember", "history"] as const,
-    { description: "What to do in the team room" },
+    { description: "What to do in the team room. ask needs agent + text (the question); delegate needs agent + text (the task) + target + scope; reply needs messageId + text; checkpoint, remember, update need text; focus takes text and/or owns; pulse, inbox, history take optional query/text." },
   ),
-  text: Type.Optional(Type.String({ description: "Focus, update, question, delegated task, checkpoint, or fact text. Record caps: update 500, checkpoint 2,000, fact 2,000, message 6,000 characters; over a cap the middle is dropped and the result says so, so keep the essential detail at the end." })),
-  agent: Type.Optional(Type.String({ description: "Peer session name for ask or delegate" })),
+  text: Type.Optional(Type.String({ description: "Body text: the question for action=ask, the task for action=delegate, the reply body for action=reply, or focus/update/checkpoint/remember text otherwise. There is no `question`/`message`/`textChat` field - put the prose in `text`. Record caps: update 500, checkpoint 2,000, fact 2,000, message 6,000 characters; over a cap the middle is dropped and the result says so, so keep the essential detail at the end." })),
+  agent: Type.Optional(Type.String({ description: "Peer session name for ask or delegate (required there, together with text)" })),
   target: Type.Optional(Type.String({ description: "Repository or component targeted by a delegated task" })),
   scope: Type.Optional(Type.String({ description: "Concrete boundaries of a delegated task" })),
   userAuthorization: Type.Optional(Type.String({ description: "Concise exact quote of the user's authorization, when applicable" })),
@@ -2008,7 +2008,7 @@ export default function (pi: ExtensionAPI) {
     const cleanAgent = agent.trim().toLowerCase();
     const clean = messageText(text, MAX_MESSAGE_LENGTH);
     const delivery = normalizeDelivery(requestedDelivery);
-    if (!cleanAgent || !clean) throw new Error(kind === "delegation" ? "Delegation requires an agent and task" : "Ask requires an agent name and question");
+    if (!cleanAgent || !clean) throw new Error(kind === "delegation" ? "Delegation requires the `agent` and `text` (the task) parameters" : "Ask requires the `agent` (peer session name) and `text` (the question) parameters");
     if (kind === "delegation" && (!delegation?.target || !delegation.scope)) {
       throw new Error("Delegation requires target and scope");
     }
@@ -2080,7 +2080,7 @@ export default function (pi: ExtensionAPI) {
     const cleanId = messageId.trim().toLowerCase();
     const clean = messageText(text, MAX_MESSAGE_LENGTH);
     const delivery = normalizeDelivery(requestedDelivery);
-    if (!cleanId || !clean) throw new Error("Reply requires a message id and text");
+    if (!cleanId || !clean) throw new Error("Reply requires the `messageId` and `text` parameters");
     return updateState((state) => {
       const matches = state.messages.filter((item) => item.toSessionId === current!.id &&
         (item.id.toLowerCase() === cleanId || item.id.toLowerCase().startsWith(cleanId)));
@@ -2356,6 +2356,17 @@ export default function (pi: ExtensionAPI) {
     ],
     parameters: TeamRoomParams,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const unknown = Object.keys(params).filter((key) => !(key in TeamRoomParams.properties));
+      if (unknown.length > 0) {
+        const valid = Object.keys(TeamRoomParams.properties).join(", ");
+        throw new Error(`Unrecognised team_room parameter(s): ${unknown.join(", ")}. Valid parameters: ${valid}. For action=ask use {"action":"ask","agent":"<peer>","text":"<question>"}; for delegate add target and scope.`);
+      }
+      if ((params.action === "ask" || params.action === "delegate" || params.action === "reply") && !params.text?.trim()) {
+        const required = params.action === "ask" ? "agent and text (the question)"
+          : params.action === "delegate" ? "agent, text (the task), target and scope"
+          : "messageId and text (the reply)";
+        throw new Error(`${params.action} requires ${required} as parameters; \`text\` is missing.`);
+      }
       const session = await ensureSession(ctx, "working");
       switch (params.action) {
         case "pulse": {

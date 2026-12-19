@@ -352,6 +352,17 @@ try {
   assert.equal(stampAfterQuietStarts, stampBeforeQuietStarts, "a quiet turn start does not swallow the update for later pulls");
   process.env.PI_TEAM_ROOM_BROADCAST = "1";
 
+  // A model that invents near-miss keys (DeepSeek used textChat/text_chat and
+  // deliveryMode) used to get only "Ask requires an agent name and question", which
+  // never named `text`/`delivery`; reject extras and name the expected fields.
+  await assert.rejects(
+    () => call(bravo, { action: "ask", agent: "alpha", textChat: "typo key", deliveryMode: "steer" }),
+    /Unrecognised team_room parameter\(s\): textChat, deliveryMode\. Valid parameters: .*\btext\b.*\bdelivery\b.*For action=ask/,
+  );
+  await assert.rejects(
+    () => call(bravo, { action: "ask", agent: "alpha" }),
+    /ask requires agent and text \(the question\) as parameters; `text` is missing/,
+  );
   assert.match(await call(bravo, { action: "ask", agent: "alpha", text: "which test is flaky?" }), /Question sent/);
   const injected = await alpha.handlers.before_agent_start({ systemPrompt: "BASE" }, alpha.ctx);
   assert.match(injected.systemPrompt, /^BASE/);
